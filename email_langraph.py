@@ -1,16 +1,23 @@
 import ast
 import re
 from datetime import datetime
+import uuid
 import streamlit as st
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import START, END, StateGraph
+from langgraph.types import interrupt, Command
 from ddgs import DDGS
 from ddgs.exceptions import DDGSException
 from openai import OpenAI
 from typing_extensions import TypedDict
 import requests
 import json
+import geopy.distance
+
 
 from itertools import islice
+import pandas as pd
 
 from house_functions import (
     get_locations, 
@@ -25,6 +32,10 @@ from house_functions import (
     crimes_trend,
     longitude_latitude_from_postcode,
     get_houses_postcode,
+    crime_calcualtion_per_year,
+    create_police_force_df,
+    get_all_station_df,
+    TRANSPORT_60_MIN,
     EFC_BASE_URL
 )
 from map_text import AMENITIES, BRANDS, DATA_SOURCES, prompt_key_list, resolve, build_search_items
@@ -37,9 +48,19 @@ STAGE_KEYS["general_places"] = set(AMENITIES) - STAGE_KEYS["specific_places"]
 
 ORDER = ["house_review_pc", "free_data", "specific_places", "general_places", "report"]
 
+@st.cache_resource
+def get_checkpointer():
+    return MemorySaver(serde=JsonPlusSerializer(pickle_fallback=True))
+
 # Configure Streamlit layout with two columns: main content and logs
 st.set_page_config(layout="wide")
 main_content, log_content = st.columns(2)
+
+if "thread_id" not in st.session_state:
+    st.session_state.thread_id = str(uuid.uuid4())
+if "pending" not in st.session_state:
+    st.session_state.pending = None
+config = {"configurable": {"thread_id": st.session_state.thread_id}}
 
 # maybe remove ---------------------------------------------------------------------
 def parse_natural_language_date(query: str):
@@ -79,8 +100,14 @@ client = OpenAI(
 )
 ddgs = DDGS()
 
+FIELD_KEYS = {"commute"}
+
+DEFAULT_DISTANCE = 2.0
+DEFAULT_COMMUTE_MINUTES = 60
 # Define state structure
 class State(TypedDict):
+    allowed_modes: list[str] | None
+    selected_destination : str | None
     user_search: str
     spec: dict
     location_results: list
@@ -96,7 +123,84 @@ class State(TypedDict):
     area_insight: str
     # event: str
 
-FIRST_PARSER_PROMPT = """You convert a house-hunting request into JSON.
+# FIRST_PARSER_PROMPT = """You convert a house-hunting request into JSON.
+# Reply with one JSON object only. No explanation, no markdown, no code fences.
+
+# Fields:
+# - "area": the place the user wants to live, e.g. "Merton, London". Use null if none is given.
+# - "amenities": a list of strings, one per thing the user wants nearby or true of the area.
+#   Each string must be copied exactly from the allowed keys below.
+#   If nothing fits, use the user's own short word instead.
+#   Only include what the user asked for.
+#   if specific brand amenities are requested, use the brand key, not the generic word.
+# - "max_distance_miles": a number.
+#   If the user states a distance, use it.
+#   "walking distance" -> 0.5
+#   "nearby", "close" or "local" -> 1.0
+#   Nothing said -> 2.0
+
+# Rules:
+# - Safety wishes ("safe", "low crime", "not dodgy") go in amenities as "safe".
+# - Good, top or outstanding schools -> "good_school_ofsted". Plain schools -> "school".
+# - A cuisine replaces the generic word: "vietnamese restaurants" -> "vietnamese", not "restaurant".
+# - Named chains use their brand key: "Morley's" -> "morleys", "Pepe's Piri Piri" -> "pepes".
+# - Use lower-case JSON values: true, false, null.
+
+# Allowed keys, by group:
+# <<KEYS>>
+
+# Example 1
+# Request: I want to find a house in Croydon, London with good schools, restaurants and parks nearby.
+# Answer: {"area": "Croydon, London", "amenities": ["good_school_ofsted", "restaurant", "park"], "max_distance_miles": 1.0}
+
+# Example 2
+# Request: Looking in Merton, London for vietnamese restaurants, Pepe's Piri Piri and Morley's within 0.5 miles, good schools, and most importantly a safe area.
+# Answer: {"area": "Merton, London", "amenities": ["vietnamese", "pepes", "morleys", "good_school_ofsted", "safe"], "max_distance_miles": 0.5}
+
+# Example 3
+# Request: Somewhere with a tube station and a gym, not too pricey.
+# Answer: {"area": null, "amenities": ["tube", "gym", "affordable"], "max_distance_miles": 2.0}
+
+# Example 4
+# Request: Zzzz
+# Answer: {"area": null, "amenities": [], "max_distance_miles": 2.0}
+
+# Request: <<QUERY>>
+# Answer:"""
+
+
+# def build_parser_prompt(query: str) -> str:
+#     return FIRST_PARSER_PROMPT.replace("<<KEYS>>", prompt_key_list()).replace("<<QUERY>>", query.strip())
+
+
+# def parse_query(raw: str) -> dict:
+#     """Turn the model's reply into a clean spec. Never raises; falls back to defaults."""
+#     default = {"area": None, "amenities": [], "max_distance_miles": 2.0}
+#     try:
+#         data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+#     except ValueError:
+#         return default
+#     if not isinstance(data, dict):
+#         return default
+
+#     amenities = []
+#     for term in data.get("amenities") or []:
+#         key = resolve(str(term))          # maps synonyms, drops unknown words
+#         if key and key not in amenities:
+#             amenities.append(key)
+
+#     try:
+#         dist = float(data.get("max_distance_miles", 2.0))
+#     except (TypeError, ValueError):
+#         dist = 2.0
+
+#     return {
+#         "area": data.get("area") or None,
+#         "amenities": amenities,
+#         "max_distance_miles": min(max(dist, 0.1), 10.0),
+#     }
+
+PARSER_PROMPT = """You convert a house-hunting request into JSON.
 Reply with one JSON object only. No explanation, no markdown, no code fences.
 
 Fields:
@@ -105,50 +209,69 @@ Fields:
   Each string must be copied exactly from the allowed keys below.
   If nothing fits, use the user's own short word instead.
   Only include what the user asked for.
-  if specific brand amenities are requested, use the brand key, not the generic word.
-- "max_distance_miles": a number.
+- "commute": {"to": "<place>", "max_minutes": <number>} if the user wants to commute somewhere, otherwise null.
+  If they give no time, use 60 and if not a multiple of 15, round down to a multiple of 15. Never put commuting in "amenities".
+- "max_distance_miles": a number, how far the amenities may be from the house.
   If the user states a distance, use it.
   "walking distance" -> 0.5
   "nearby", "close" or "local" -> 1.0
   Nothing said -> 2.0
+  This does not apply to the commute.
 
 Rules:
-- Safety wishes ("safe", "low crime", "not dodgy") go in amenities as "safe".
-- Good, top or outstanding schools -> "good_school_ofsted". Plain schools -> "school".
+- A safe area, low crime or "not dodgy" -> "safe". Violent or knife crime specifically -> "violence_low".
+- A quiet or peaceful area -> "quiet". Clean air or low pollution -> "clean_air".
+- Energy efficient or cheap to heat -> "energy_efficient".
+- Schools, including "good" or "top" schools -> "school".
 - A cuisine replaces the generic word: "vietnamese restaurants" -> "vietnamese", not "restaurant".
 - Named chains use their brand key: "Morley's" -> "morleys", "Pepe's Piri Piri" -> "pepes".
+- "Bank station" or "the City" is a commute destination, never the amenity "bank".
 - Use lower-case JSON values: true, false, null.
 
 Allowed keys, by group:
 <<KEYS>>
 
 Example 1
-Request: I want to find a house in Croydon, London with good schools, restaurants and parks nearby.
-Answer: {"area": "Croydon, London", "amenities": ["good_school_ofsted", "restaurant", "park"], "max_distance_miles": 1.0}
+Request: I want to find a house in Croydon, London with schools, restaurants and parks nearby.
+Answer: {"area": "Croydon, London", "amenities": ["school", "restaurant", "park"], "commute": null, "max_distance_miles": 1.0}
 
 Example 2
 Request: Looking in Merton, London for vietnamese restaurants, Pepe's Piri Piri and Morley's within 0.5 miles, good schools, and most importantly a safe area.
-Answer: {"area": "Merton, London", "amenities": ["vietnamese", "pepes", "morleys", "good_school_ofsted", "safe"], "max_distance_miles": 0.5}
+Answer: {"area": "Merton, London", "amenities": ["vietnamese", "pepes", "morleys", "school", "safe"], "commute": null, "max_distance_miles": 0.5}
 
 Example 3
-Request: Somewhere with a tube station and a gym, not too pricey.
-Answer: {"area": null, "amenities": ["tube", "gym", "affordable"], "max_distance_miles": 2.0}
+Request: Somewhere with a tube station and a gym on a quiet street.
+Answer: {"area": null, "amenities": ["tube", "gym", "quiet"], "commute": null, "max_distance_miles": 2.0}
 
 Example 4
+Request: Clapham, London, cafes within walking distance and under 45 minutes to Canary Wharf, low pollution.
+Answer: {"area": "Clapham, London", "amenities": ["cafe", "clean_air"], "commute": {"to": "Canary Wharf", "max_minutes": 45}, "max_distance_miles": 0.5}
+
+Example 5
 Request: Zzzz
-Answer: {"area": null, "amenities": [], "max_distance_miles": 2.0}
+Answer: {"area": null, "amenities": [], "commute": null, "max_distance_miles": 2.0}
 
 Request: <<QUERY>>
 Answer:"""
 
 
+def key_list() -> str:
+    """Grouped allowed keys, built from the live lookup tables."""
+    groups: dict[str, list[str]] = {}
+    for k, v in {**AMENITIES, **BRANDS}.items():
+        groups.setdefault(v["group"], []).append(k)
+    groups["data (non-search)"] = [k for k in DATA_SOURCES if k not in FIELD_KEYS]
+    return "\n".join(f"{g}: {', '.join(ks)}" for g, ks in groups.items())
+
+
 def build_parser_prompt(query: str) -> str:
-    return FIRST_PARSER_PROMPT.replace("<<KEYS>>", prompt_key_list()).replace("<<QUERY>>", query.strip())
+    return PARSER_PROMPT.replace("<<KEYS>>", key_list()).replace("<<QUERY>>", query.strip())
 
 
 def parse_query(raw: str) -> dict:
     """Turn the model's reply into a clean spec. Never raises; falls back to defaults."""
-    default = {"area": None, "amenities": [], "max_distance_miles": 2.0}
+    default = {"area": None, "amenities": [], "commute": None,
+               "max_distance_miles": DEFAULT_DISTANCE}
     try:
         data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
     except ValueError:
@@ -159,17 +282,27 @@ def parse_query(raw: str) -> dict:
     amenities = []
     for term in data.get("amenities") or []:
         key = resolve(str(term))          # maps synonyms, drops unknown words
-        if key and key not in amenities:
+        if key and key not in FIELD_KEYS and key not in amenities:
             amenities.append(key)
 
+    commute = None
+    c = data.get("commute")
+    if isinstance(c, dict) and c.get("to"):
+        try:
+            minutes = int(c.get("max_minutes", DEFAULT_COMMUTE_MINUTES))
+        except (TypeError, ValueError):
+            minutes = DEFAULT_COMMUTE_MINUTES
+        commute = {"to": str(c["to"]).strip(), "max_minutes": min(max(minutes, 5), 180)}
+
     try:
-        dist = float(data.get("max_distance_miles", 2.0))
+        dist = float(data.get("max_distance_miles", DEFAULT_DISTANCE))
     except (TypeError, ValueError):
-        dist = 2.0
+        dist = DEFAULT_DISTANCE
 
     return {
         "area": data.get("area") or None,
         "amenities": amenities,
+        "commute": commute,
         "max_distance_miles": min(max(dist, 0.1), 10.0),
     }
 
@@ -187,22 +320,19 @@ class AreaGathererAgent:
 
         message = response.choices[0].message
 
-        if hasattr(message, 'content') and message.content:
-            insights = ast.literal_eval(message.content.strip())
-            print(f"content: {insights}")
-        elif hasattr(message, 'reasoning') and message.reasoning:
-            # Local server put the actual text inside the reasoning block
-            insights = ast.literal_eval(message.reasoning.strip())
-            print(f"reasoning: {insights}")
+        raw = message.content or getattr(message, "reasoning", "") or ""
 
+        spec = parse_query(raw)
+        if hasattr(message, 'content') and message.content:
+            insights = spec
+            print(f"content: {insights}")
         util_st_log(f"disgested input {insights}...")
         location_query = insights["area"]
-        spec = insights
         util_st_log(f"Gathering location information for {location_query} with these amenities{spec}...")
 
         location_results = get_locations(location_query)
-        main_content.write(f"Finding houses in {location_query}")
-        return {"spec":spec, "user_search":state["user_search"], "location_results": location_results, "matched_location":"", "location":location_query, "area_insight": "", "df_results": [], "house_area_insight": "", "efc_data": [], "crime_information": [], "house_analysis": "", "need_summary": False, "iteration": 0}
+        main_content.write(f"Finding houses in {location_query}")      
+        return {"allowed_modes": state["allowed_modes"], "spec":spec, "user_search":state["user_search"], "location_results": location_results, "matched_location":"", "location":location_query, "area_insight": "", "df_results": [], "house_area_insight": "", "efc_data": [], "crime_information": [], "house_analysis": "", "need_summary": False, "iteration": 0}
 
 class LocationReviewerAgent:
     def analyze_location_results(self, state: State):
@@ -271,7 +401,7 @@ class LocationReviewerAgent:
             insights = f"Analyze agent API Error ({type(e).__name__}): {str(e)}"
             print("\n\n ",insights)
         util_st_log(f"Insights generated ({len(insights)} chars): {insights[:50]}...")
-        return {"location_results": state["location_results"],  "matched_location":insights, "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": "", "df_results": []}
+        return {"allowed_modes": state["allowed_modes"], "location_results": state["location_results"],  "matched_location":insights, "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": "", "df_results": []}
 
 class HouseReviewerAgent:
     def house_pc(self, state: State, max_retries: int = 3):
@@ -283,29 +413,168 @@ class HouseReviewerAgent:
         main_content.write("No matching houses found." if filtered_df.empty else f"Found {len(filtered_df)} matching houses.")
         postcode_filtered_df = filtered_df.assign(longitude=filtered_df["Postcode"].apply(longitude_latitude_from_postcode).str[0], latitude=filtered_df["Postcode"].apply(longitude_latitude_from_postcode).str[1])
         print(f"Filtered DataFrame postcodes results: {postcode_filtered_df}")
-        it = iter(postcode_filtered_df["Postcode"]) 
-        res = [list(islice(it, 100)) for _ in range((len(postcode_filtered_df["Postcode"]) + 100 - 1) // 100)]
+        postcodes = postcode_filtered_df["Postcode"].tolist()
         list_postcodes = []
-        for postcode_batch in res:
+        for i in range(0, len(postcodes), 100):
+            postcode_batch = postcodes[i:i + 100]
             payload = {"postcodes": postcode_batch}
-            res = requests.post("https://api.postcodes.io/postcodes", json=payload).json()
-            list_postcodes.extend([item['result'] for item in res.get('result', []) if item['result']])
-        lsoa_mapping = {item['postcode']: item['lsoa'] for item in list_postcodes}
-        postcode_filtered_df['LSOA'] = postcode_filtered_df['Postcode'].map(lsoa_mapping)
+            response = requests.post(
+                "https://api.postcodes.io/postcodes",
+                json=payload
+            ).json()
+            list_postcodes.extend(
+                item["result"]
+                for item in response.get("result", [])
+                if item.get("result")
+            )
+        lsoa_mapping = {
+            item["postcode"]: item["lsoa"]
+            for item in list_postcodes
+        }
+        police_force_mapping = {
+            item["postcode"]: item["pfa"]
+            for item in list_postcodes
+        }
+        postcode_filtered_df["LSOA"] = (
+            postcode_filtered_df["Postcode"].map(lsoa_mapping)
+        )
+        postcode_filtered_df["PFA"] = (
+            postcode_filtered_df["Postcode"].map(police_force_mapping)
+        )
         print("FINIDSHED HOUSE PC")
-        return {"location_results": state["location_results"],"df_results": postcode_filtered_df,  "matched_location":state["matched_location"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": ""}
+        return {"allowed_modes": state["allowed_modes"], "location_results": state["location_results"],"df_results": postcode_filtered_df, "unfiltered_df_results": postcode_filtered_df,  "matched_location":state["matched_location"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": ""}
+
+def filter_by_crime_safe(postcode_filtered_df):
+    population_df = pd.read_csv("/Users/danishanrahulan/Downloads/ons_population_19_24/Mid-2024 LSOA 2021-Table 1.csv",skiprows=3)
+    lsoa_scores= create_police_force_df(postcode_filtered_df)
+    lsoa_scores["LSOA name"] = lsoa_scores["LSOA name"].str.strip().str.lower()
+    population_df["LSOA 2021 Name"] = (
+        population_df["LSOA 2021 Name"].str.strip().str.lower()
+    )
+    weighted_score_with_population = crime_calcualtion_per_year(lsoa_scores, population_df, 'LSOA 2021 Name')
+    safe = weighted_score_with_population.loc[weighted_score_with_population["safety_score"] > 64]
+    filter_by_crime_safe = postcode_filtered_df.loc[postcode_filtered_df["LSOA"].str.lower().isin(safe["LSOA name"])]
+
+    postcode_filtered_df = postcode_filtered_df.loc[postcode_filtered_df["LSOA"].str.lower().isin(safe["LSOA name"])]
+    postcode_filtered_df["LSOA"] = (
+        postcode_filtered_df["LSOA"].str.strip().str.lower()
+    )
+    filter_by_crime = postcode_filtered_df.merge(
+            safe[["LSOA name","safety_score"]],
+            left_on="LSOA",
+            right_on="LSOA name",
+            how="left"
+        )
+    filter_by_crime = filter_by_crime.drop(columns=["LSOA"])
+    return filter_by_crime_safe, filter_by_crime
+
+def calculate_radius(max_time, radius_60):
+    return radius_60 * (max_time / 60)
+
+def applicable_stations(transport_df, destination_detail):
+    transport_df["lat"] = pd.to_numeric(transport_df["lat"], errors="coerce")
+    transport_df["lon"] = pd.to_numeric(transport_df["lon"], errors="coerce")
+    print("destination detail ", destination_detail)
+    dest_coords = (destination_detail['lat'], destination_detail['lon'])
+
+    # 2. Compute geodesic distance row by row
+    transport_df["distance_to_destination"] = [
+        geopy.distance.geodesic((lat, lon), dest_coords).km
+        if pd.notnull(lat) and pd.notnull(lon)
+        else None
+        for lat, lon in zip(transport_df["lat"], transport_df["lon"])
+    ]
+    return transport_df
+
+def transport_filtering(state):
+    # SET LIMIT OF TIME 180MINS
+    transport_distances = {}
+    national_rail_df, rail_df, bus_df = get_all_station_df()
+    user_chosen_destination = transport_locations_options(national_rail_df, rail_df, bus_df, state["spec"]["commute"]["to"],state["allowed_modes"])
+    max_time = state["spec"]["commute"]["max_minutes"]
+    transport_distances = {
+        mode: calculate_radius(TRANSPORT_60_MIN[mode], max_time)
+        for mode in state["allowed_modes"]
+        if mode in TRANSPORT_60_MIN
+    }
+    print(f"selected_destination\n", user_chosen_destination)
+
+    final_national_rail_df = applicable_stations(national_rail_df, user_chosen_destination['selected_destination'])
+    final_rail_df = applicable_stations(rail_df, user_chosen_destination['selected_destination'])
+    # bus_df = applicable_stations(national_rail_df, state["selected_destination"])
+    print("applciatable tube")
+    print(final_rail_df.loc[final_rail_df["distance_to_destination"]<= transport_distances['tube']])
+    print("national trains")
+    print(final_national_rail_df.loc[final_national_rail_df["distance_to_destination"]<= transport_distances['national-rail']])
+    return{ "selected_destination":user_chosen_destination}
+
+
+
+def transport_locations_options(national_rail_df, rail_df, bus_df, destination, modes):
+    destination = destination.lower().replace("station", "")
+    mode_dfs = {
+        "national-rail": national_rail_df,
+        "tube": rail_df,
+        # "bus": bus_df,
+    }
+    similar_stops = {}
+    print(f"Destination for contains ",destination)
+    print(modes)
+    for mode, df in mode_dfs.items():
+        print("before if mode is ",mode)
+        if mode in modes:
+            print("in if")
+            print(mode)
+            similar_stops[mode] =  (
+                df.loc[
+                    df["name"].str.contains(destination, case=False, na=False, regex=False),
+                    ["name", "lat", "lon"],
+                ]
+                .drop_duplicates(subset="name")
+            )
+            print(similar_stops[mode])
+
+    print(f"similar stops check\n",similar_stops)
+    options = (
+        [{"name": x["name"], "type": "national_rail", "lat":x["lat"], "lon":x["lon"]} for x in similar_stops["national-rail"].to_dict("records")]
+        + [{"name": x["name"], "type": "rail", "lat":x["lat"], "lon":x["lon"]} for x in similar_stops["tube"].to_dict("records")]
+        # + [{"name": x, "type": "bus"} for x in similar_bus]
+    )
+    selected = interrupt({
+        "type": "destination_selection",
+        "options": options
+    })
+    print({
+        "selected_destination": selected
+    })
+    return {
+        "selected_destination": selected
+    }
 
 def free_data(state):
     print(f"free_data_node:")
-    wanted = set(state["spec"]["amenities"]) & STAGE_KEYS["free_data"]   # e.g. {"safe", "good_school_ofsted"}
+    requested_filter_by_crime = None
+    spec_set = set(state["spec"]["amenities"])
+    spec_set.update({"commute"} if state["spec"]["commute"]else None)
+    wanted = spec_set & STAGE_KEYS["free_data"]   # e.g. {"safe", "good_school_ofsted"}
     matched_location = state["matched_location"]
+    print("wanted")
+    filtered_df_crime_safe, filter_by_crime = filter_by_crime_safe(state["df_results"])
     if "safe" in wanted:
         print("call police data")
-    #     candidates = filter_by_crime(candidates)
-    if "good_school_ofsted" in wanted:
-        print("call school list")
+        requested_filter_by_crime = filtered_df_crime_safe
+        print(requested_filter_by_crime)
+    else:
+        requested_filter_by_crime = filter_by_crime
+    if "commute" in wanted:
+        print("commute")
+        print(state["spec"]["commute"])
+        print(state["allowed_modes"])
+        transport_filtering(state)
+        # NATIONAL_RAIL_DF, RAIL_DF, BUS_DF = get_all_station_df()
+        # options = transport_locations_options(NATIONAL_RAIL_DF, RAIL_DF, BUS_DF, state["spec"]["commute"]["to"],state["allowed_modes"] )
     #     candidates = filter_by_ofsted(candidates, state["spec"]["max_distance_miles"])
-    return {"matched_location": matched_location}
+    return {"allowed_modes": state["allowed_modes"], "location_results": state["location_results"],"df_results": requested_filter_by_crime, "unfiltered_df_results":filter_by_crime,  "matched_location":state["matched_location"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": ""}
 
 def general_places(state):
     print(f"general_places:")
@@ -497,11 +766,17 @@ class CrimeInformationAgent:
 def next_stage(current):
     def router(state):
         print(f"Routing from stage: {current}")
+        print(f"check spec {state["spec"]}")
+        spec_set = set(state["spec"]["amenities"])
+        spec_set.update({"commute"} if state["spec"]["commute"]else None)
+        print(f"spec state is {spec_set }")
+        # print(f"check {spec_set & STAGE_KEYS[stage]}")
         if not state["matched_location"]:
             print("No matched_location found, routing to no_matches")
             return "no_matches"
         for stage in ORDER[ORDER.index(current) + 1:]:
-            if stage == "report" or set(state["spec"]["amenities"]) & STAGE_KEYS[stage]:
+            print(f"checking stage{spec_set} and {spec_set}")
+            if stage == "report" or spec_set & STAGE_KEYS[stage]:
                 return stage
     return router
 
@@ -520,6 +795,7 @@ crime_information_agent = CrimeInformationAgent()
 
 # Build the state graph
 builder = StateGraph(State)
+
 builder.add_node("location_gatherer", location_gatherer.location_check)
 builder.add_node("location_reviewer", location_reviewer.analyze_location_results)
 builder.add_node("house_review_pc", house_review_pc.house_pc)
@@ -552,13 +828,57 @@ for stage in ORDER[:-1]:
 
 # FIXED: Added the final edge to tell LangGraph where the execution ends
 builder.add_edge("report", END)
+graph = builder.compile(checkpointer=get_checkpointer())
+with main_content.form("search_form"):
+    user_search = st.text_input("Where are you looking?","Merton, London, with good schools and indian restaurants, all in walking distance")
+    allow_london_transport = st.checkbox("Allow London transport", value=True)
+    allow_national_rail = st.checkbox("Allow National Rail", value=True)
+    submitted = st.form_submit_button("Generate Report")
 
-graph = builder.compile()
-
-# User input and process trigger
-user_search = main_content.text_input("Enter the location to find houses and what amenties you are looking for", "Merton, London, with good schools and indian restaurants, all in walking distance")
-if main_content.button("Generate Report"):
-    initial_state = {"user_search": user_search, "location_results": [], "matched_location": "", "df_results": [], "house_area_insight": "", "efc_data": [], "crime_information": {}, "house_analysis": "", "need_summary": False, "iteration": 0, "location": ""}
-    # Using streamlit spinner for better UX while running
+if submitted:
+    allowed_modes = []
+    if allow_london_transport:
+        allowed_modes.extend(["tube", "dlr", "overground", "elizabeth-line"])
+    if allow_national_rail:
+        allowed_modes.append("national-rail")
+    initial_state = {
+                    "user_search": user_search,
+                    "allowed_modes": allowed_modes or None,
+                    "selected_destination": "",
+                    "location_results": [], 
+                    "matched_location": "", 
+                    "df_results": [], 
+                    "house_area_insight": "", 
+                    "efc_data": [], 
+                    "crime_information": {},
+                    "house_analysis": "",
+                    "need_summary": False,
+                    "iteration": 0,
+                    "location": ""}
+    st.session_state.thread_id = str(uuid.uuid4())      # fresh run
+    config = {"configurable": {"thread_id": st.session_state.thread_id}}
     with st.spinner(f"Agents are researching {user_search}... Check logs for details."):
-        graph.invoke(initial_state)
+        # Using streamlit spinner for better UX while running
+        result = graph.invoke(initial_state, config)
+        st.session_state.pending = result.get("__interrupt__")
+if st.session_state.pending:
+    payload = st.session_state.pending[0].value
+    names = [o["name"] for o in payload["options"]]
+    # SAFTEY CHECK FOR NAMES NEEDED
+    choice = st.selectbox("Which destination did you mean?", names)
+    print(names)
+    chosen = next(o for o in payload["options"] if o["name"] == choice)
+    if st.button("Confirm destination"):
+        result = graph.invoke(Command(resume=chosen), config)
+        st.session_state.pending = result.get("__interrupt__")  # None when finished
+        st.rerun()
+# else:
+#     graph = builder.compile()
+
+# # User input and process trigger
+# # user_search = main_content.text_input("Enter the location to find houses and what amenties you are looking for", "Merton, London, with good schools and indian restaurants, all in walking distance")
+# if main_content.button("Generate Report"):
+#     initial_state = {"user_search": user_search, "location_results": [], "matched_location": "", "df_results": [], "house_area_insight": "", "efc_data": [], "crime_information": {}, "house_analysis": "", "need_summary": False, "iteration": 0, "location": ""}
+#     # Using streamlit spinner for better UX while running
+#     with st.spinner(f"Agents are researching {user_search}... Check logs for details."):
+#         graph.invoke(initial_state)

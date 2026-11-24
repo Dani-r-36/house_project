@@ -6,6 +6,7 @@ import re
 from rapidfuzz import fuzz, process, utils
 import itertools
 import string
+import numpy as np
 from geopy.geocoders import Nominatim
 import ast
 from dotenv import load_dotenv
@@ -17,6 +18,12 @@ OUTWARD_CODE = r"^[A-Z]{1,2}\d[A-Z\d]?$"
 
 EFC_API_KEY = os.getenv('ENERGY_PERFORMANCE_KEY')
 EFC_BASE_URL = "https://api.get-energy-performance-data.communities.gov.uk/api/domestic/search?"
+
+TRANSPORT_60_MIN = {
+    "bus":15,
+    "tube": 25,
+    "national-rail": 50
+}
 
 """"house location validation and search functions"""
 def filter_house_df(location_dict):
@@ -348,6 +355,96 @@ def crimes_trend(location, back_year, last_month):
 # month = int(datetime.now().month)
 # crime_difference_per_year, crime_each_year = crimes_trend("Elephant & castle, London", year, month)
 
+
+LATEST_POLICE_CSV = "/Users/danishanrahulan/Downloads/police_force_2026_09"
+def create_police_force_df(postcode_filtered_df):
+    police_files = []
+    li = []
+    weights = {
+        "Homicide": 10,
+        "Sexual offences": 8,
+        "Robbery": 7,
+        "Violence with injury": 7,
+        "Possession of weapons": 6,
+        "Burglary": 5,
+        "Violence without injury": 4,
+        "Theft from the person": 4,
+        "Vehicle crime": 3,
+        "Criminal damage arson": 3,
+        "Public order": 2.5,
+        "Shoplifting": 2,
+        "Other theft": 2,
+        "Bicycle theft": 1.5,
+        "Drugs": 1.5,
+        "Anti-social behaviour": 1,
+        "Other crime": 2,
+    }
+    police_force_list = set(postcode_filtered_df["PFA"].dropna())
+    directory = os.listdir(LATEST_POLICE_CSV)
+    for police_force in police_force_list:
+        for fname in directory:
+            file_path = LATEST_POLICE_CSV + os.sep + fname
+            if os.path.isfile(file_path):
+                f = open(LATEST_POLICE_CSV + os.sep + fname, 'r')
+                if police_force in f.read(): police_files.append(file_path)
+    if len(police_files)>0:
+        for file in police_files:
+            df = pd.read_csv(file, index_col=None, header=0)
+            li.append(df)
+    if len(li)>0:
+        police_force_pd = pd.concat(li, axis=0, ignore_index=True)
+        print(postcode_filtered_df.columns)
+        filtered_postcode_police_data = police_force_pd[police_force_pd["LSOA name"].isin(postcode_filtered_df["LSOA"])]
+        filtered_postcode_police_data["severity_score"] = filtered_postcode_police_data["Crime type"].map(weights)
+        lsoa_scores = (
+            filtered_postcode_police_data
+            .groupby("LSOA name", as_index=False)["severity_score"]
+            .sum()
+        )
+        return lsoa_scores
+    return None
+
+def crime_calcualtion_per_year(total_crimes_year_lsoa, pop_df,lsoa_column):
+    print("inside crime calcuation")
+    total_crimes_year_lsoa = total_crimes_year_lsoa.merge(
+        pop_df[[lsoa_column, "Total"]],
+        left_on="LSOA name",
+        right_on=lsoa_column,
+        how="left"
+    )
+    total_crimes_year_lsoa = total_crimes_year_lsoa.drop(columns=[lsoa_column])
+    total_crimes_year_lsoa["severity_score"] = total_crimes_year_lsoa["severity_score"].astype(float)
+    total_crimes_year_lsoa["Total"] = total_crimes_year_lsoa["Total"].str.strip().str.replace(",", "").astype(int)
+
+    total_crimes_year_lsoa["crime_per_pop"] = (
+        total_crimes_year_lsoa["severity_score"]
+        / total_crimes_year_lsoa["Total"]
+    ) * 1000
+
+    total_crimes_year_lsoa["safety_score"] = (
+        100
+        * np.exp(
+            -total_crimes_year_lsoa["crime_per_pop"]
+            * np.log(2)
+            / 20
+        )
+    )
+    print(f"total crimes which is na ",
+        total_crimes_year_lsoa["Total"].isna().sum()
+    )
+    return total_crimes_year_lsoa
+
+
+# population_df = pd.read_csv("/Users/danishanrahulan/Downloads/ons_population_19_24/Mid-2024 LSOA 2021-Table 1.csv",skiprows=3)
+# lsoa_scores= police_force_df(postcode_filtered_df)
+# lsoa_scores["LSOA name"] = lsoa_scores["LSOA name"].str.strip().str.lower()
+# population_df["LSOA 2021 Name"] = (
+#     population_df["LSOA 2021 Name"].str.strip().str.lower()
+# )
+# weighted_score_with_population = crime_calcualtion_per_year(lsoa_scores, population_df, 'LSOA 2021 Name')
+# safe = weighted_score_with_population.loc[weighted_score_with_population["safety_score"] > 64]
+# postcode_filtered_df.loc[postcode_filtered_df["LOSA"].str.lower().isin(safe["LSOA name"])]
+
 """postcode extraction list"""
 
 def longitude_latitude_from_postcode(postcode):
@@ -362,3 +459,110 @@ def longitude_latitude_from_postcode(postcode):
 def get_houses_postcode(filtered_df):
     if filtered_df is not None and not filtered_df.empty:
         return set(filtered_df["Postcode"].str.upper().unique().tolist())
+
+
+"""Transport links"""
+NATIONAL_RAIL_API = f"https://api1.raildata.org.uk/1010-nationalrail-knowledgebase-stations-feed-_json_---production5_0/stations"
+TFL_API = f"https://api.tfl.gov.uk/StopPoint/Mode/"
+NATIONAL_RAIL_API_KEY = os.getenv('NATIONAL_RAIL_KEY')
+TFL_API_KEY = os.getenv('TFL_API_KEY')
+def get_all_national_data():
+    headers={"x-apikey":NATIONAL_RAIL_API_KEY, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept": "application/json",}
+    response = requests.get(NATIONAL_RAIL_API, headers = headers)
+
+    if response.status_code == 200:
+        print("got national rail station data")
+        return response.json()
+    else:
+        print(response.status_code)
+        print(response.text)
+        print(f"Error {response.status_code}: {response.text}")
+        return None
+
+def get_tfl_data(modes):
+    all_stops = []
+    page = 1
+    while True:
+        url = f"{TFL_API}{modes}"
+        params = {
+            "app_key": TFL_API_KEY,
+            "page": page,
+        }
+        response = requests.get(url, params=params)
+        response.raise_for_status()
+        data = response.json()
+        stops = data["stopPoints"]
+        all_stops.extend(stops)
+        print(
+            f"Page {data['page']}: "
+            f"{len(stops)} stops "
+            f"/ {data['total']} total"
+        )
+        # We've received everything
+        if len(all_stops) >= data["total"]:
+            break
+        page += 1
+    return all_stops
+
+def sort_national_rail():
+    data = get_all_national_data()
+    return pd.DataFrame([
+        {
+            "name": station["name"],
+            "crs_code": station["crsCode"],
+            "postcode": station["address"]["postcode"],
+            "lat": station["location"]["latitude"],
+            "lon": station["location"]["longitude"],
+            "operator": (
+                station["stationOperator"]["name"]
+                if station["stationOperator"]
+                else None
+            ),
+        }
+        for station in data["stations"]
+    ])
+
+def stops_to_df(stops):
+    return pd.DataFrame([
+        {
+            "id": stop.get("id"),
+            "name": stop.get("commonName"),
+            "lat": stop.get("lat"),
+            "lon": stop.get("lon"),
+            "place_type": stop.get("placeType"),
+        }
+        for stop in stops
+    ])
+
+def get_all_station_df():
+    rail_stops = get_tfl_data("tube,overground,elizabeth-line,dlr,tram")
+    # bus_stops = get_tfl_data("bus")
+    rail_df = stops_to_df(rail_stops)
+    # bus_df = stops_to_df(bus_stops)
+    national_rail_df = sort_national_rail()
+    return national_rail_df, rail_df, None
+
+
+TRANSITOUS_BASE = "https://api.transitous.org"
+TRANSITOUS_HEADERS = {"User-Agent": "house_planner/1.0"}
+
+def find_station(name):
+    r = requests.get(f"{TRANSITOUS_BASE}/api/v1/geocode",
+                        params={"text": name}, headers=TRANSITOUS_HEADERS)
+    r.raise_for_status()
+    results = r.json()
+    stops = [x for x in results if x.get("type") == "STOP"]
+    best = (stops or results)[0]
+    return best["id"]  # or f'{best["lat"]},{best["lon"]}'
+
+def journeys(origin, dest, arrive):
+    r = requests.get(f"{TRANSITOUS_BASE}/api/v5/plan", headers=TRANSITOUS_HEADERS, params={
+        "fromPlace": find_station(origin),
+        "toPlace": find_station(dest),
+        "time": arrive,
+        "arriveBy":True,
+        "maxTransfers": 2,
+    })
+    r.raise_for_status()
+
+    return [it for it in r.json()["itineraries"]]

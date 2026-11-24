@@ -219,25 +219,10 @@ DATA_SOURCES: dict[str, dict] = {
         "how": "crimes per 1,000 residents per LSOA, ranked as a percentile across London",
         "join_key": "LSOA 2021 code (via postcodes.io)",
     },
-    "burglary_low": {
-        "source": "data.police.uk, filtered to category 'burglary'",
-        "how": "same as 'safe' but one crime category",
-        "join_key": "LSOA 2021 code",
-    },
     "violence_low": {
         "source": "data.police.uk, categories 'violent-crime' + 'robbery'",
         "how": "same as 'safe' but one crime category group",
         "join_key": "LSOA 2021 code",
-    },
-    "good_school_ofsted": {
-        "source": "DfE Get Information About Schools + Ofsted inspection outcomes",
-        "how": "filter schools to Outstanding/Good, then nearest-neighbour distance",
-        "join_key": "school lat/lon (or postcode)",
-    },
-    "good_school_results": {
-        "source": "DfE school performance tables (KS2 / GCSE / Progress 8)",
-        "how": "threshold on published results, then nearest-neighbour distance",
-        "join_key": "school URN",
     },
     "commute": {
         "source": "TfL Unified API journey planner",
@@ -252,11 +237,6 @@ DATA_SOURCES: dict[str, dict] = {
     "clean_air": {
         "source": "London Air Quality Network / DEFRA modelled NO2",
         "how": "annual mean at the anchor point",
-        "join_key": "lat/lon",
-    },
-    "low_flood_risk": {
-        "source": "Environment Agency flood risk datasets",
-        "how": "flood zone at the anchor point",
         "join_key": "lat/lon",
     },
     "fast_broadband": {
