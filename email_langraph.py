@@ -1,6 +1,6 @@
 import ast
 import re
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import uuid
 import streamlit as st
 from langgraph.checkpoint.memory import MemorySaver
@@ -36,11 +36,17 @@ from house_functions import (
     crime_calcualtion_per_year,
     create_police_force_df,
     get_all_station_df,
+    stops_to_df,
+    get_tfl_data,
+    sort_national_rail,
     tfl_travel_time,
+    transitous_travel_time,
     TRANSPORT_60_MIN,
     EFC_BASE_URL
 )
 from map_text import AMENITIES, BRANDS, DATA_SOURCES, prompt_key_list, resolve, build_search_items
+
+TRANSPORT_CACHE = {}
 
 STAGE_KEYS = {
     "free_data":       set(DATA_SOURCES),
@@ -471,6 +477,34 @@ def filter_by_crime_safe(postcode_filtered_df):
     filter_by_crime = filter_by_crime.drop(columns=["LSOA"])
     return filter_by_crime_safe, filter_by_crime
 
+LOADERS = {
+    "tube": lambda: stops_to_df(get_tfl_data("tube,overground,elizabeth-line,dlr,tram")),
+    "national-rail": sort_national_rail,
+    # "bus": lambda: stops_to_df(get_tfl_data("bus")),
+}
+
+MODE_ALIASES = {"dlr": "tube", "overground": "tube",
+                "elizabeth-line": "tube", "tram": "tube"}
+
+def normalise_modes(requested):
+    modes = {MODE_ALIASES.get(m, m) for m in requested}
+    unsupported = modes - LOADERS.keys()
+    if unsupported:
+        print(f"Skipping unsupported modes: {sorted(unsupported)}")
+    return modes & LOADERS.keys()
+
+
+def get_station_dfs(modes):
+    dfs = {}
+    for mode in modes:
+        df = LOADERS[mode]()
+        if df is not None and not df.empty:
+            dfs[mode] = df
+        else:
+            print(f"No station data for {mode}, skipping")
+    return dfs
+
+
 def calculate_radius(max_time, radius_60):
     return radius_60 * (max_time / 60)
 
@@ -489,103 +523,80 @@ def applicable_stations(transport_df, destination_detail):
     ]
     return transport_df
 
-def transport_gathering(stations_df, user_chosen_destination, transport_distances, mode):
-    final_station_df = applicable_stations(stations_df, user_chosen_destination['selected_destination'])
-    # bus_df = applicable_stations(national_rail_df, state["selected_destination"])
-    print("applciatable mode")
-    within_distance_stations = final_station_df.loc[final_station_df["distance_to_destination"]<= transport_distances[mode]]
-    print(within_distance_stations)
-    houses_df = closest_transports(stations_df, houses_df, mode)
-    valid_station = set(within_distance_stations['name'])
-    houses_df[f"matching_{mode}_stations"] = houses_df[f"nearest_{mode}_stations"].apply(
-        lambda stations: [s for s in stations if s in valid_station]
+def filter_homes_df_with_transport(houses_df, valid_transports, mode):
+    matching_col = f"matching_{mode}_stations"
+    houses_df[matching_col] = houses_df[f"nearest_{mode}_stations"].apply(
+        lambda stations: [s for s in stations if s in valid_transports]
     )
-    stations_names = {
-        station
-        for stations in houses_df[f"matching_{mode}_stations"].to_list()
-        for station in stations
-    }
-    within_distance_stations = within_distance_stations.loc[within_distance_stations["name"].isin(stations_names)]
-    return within_distance_stations
+    return houses_df
+
+def transport_gathering(stations_df, houses_df, destination, max_distance, mode):
+    nearby = applicable_stations(stations_df, destination["selected_destination"])
+    nearby = nearby[nearby["distance_to_destination"] <= max_distance]
+    if nearby.empty:
+        return nearby
+
+    houses_df = closest_transports(stations_df, houses_df, mode)
+    valid = set(nearby["name"])
+    houses_df = filter_homes_df_with_transport(houses_df, valid, mode)
+    used = {s for stations in houses_df[f"matching_{mode}_stations"] for s in stations}
+    return nearby[nearby["name"].isin(used)], houses_df
 
 
-def transport_filtering(state):
-    # SET LIMIT OF TIME 180MINS
-    transport_distances = {}
-    modes_requested = state["allowed_modes"]
-    modes_requested = set(modes_requested) - {'dlr', 'overground', 'elizabeth-line'}
-    national_rail_df, tube_df, bus_df = get_all_station_df()
-    user_chosen_destination = transport_locations_options(national_rail_df, tube_df, bus_df, state["spec"]["commute"]["to"],modes_requested)
+def transport_filtering(state, houses_df, modes):
+
+    station_dfs = get_station_dfs(modes)
+    if not station_dfs:
+        raise ValueError("None of the requested modes have station data")
+
     max_time = state["spec"]["commute"]["max_minutes"]
-    transport_distances = {
-        mode: calculate_radius(TRANSPORT_60_MIN[mode], max_time)
-        for mode in state["allowed_modes"]
-        if mode in TRANSPORT_60_MIN
+    distances = {
+        m: calculate_radius(TRANSPORT_60_MIN[m], max_time)
+        for m in station_dfs
+        if m in TRANSPORT_60_MIN
     }
-    print(f"selected_destination\n", user_chosen_destination)
 
-    # final_national_rail_df = applicable_stations(national_rail_df, user_chosen_destination['selected_destination'])
-    # final_tube_df = applicable_stations(tube_df, user_chosen_destination['selected_destination'])
-    # # bus_df = applicable_stations(national_rail_df, state["selected_destination"])
-    # print("applciatable tube")
-    # within_distance_tube = final_tube_df.loc[final_tube_df["distance_to_destination"]<= transport_distances['tube']]
-    # print(within_distance_tube)
-    # print("national trains")
-    # within_distance_national_rail = final_national_rail_df.loc[final_national_rail_df["distance_to_destination"]<= transport_distances['national-rail']]
-    # print(within_distance_national_rail)
-    # print("bus")
-    # # within_distance_bus = final_bus_df.loc[final_bus_df["distance_to_destination"]<= transport_distances['bus']]
-    # # print(within_distance_bus)
-    # houses_df = closest_transports(national_rail_df, state["df_results"], "national-rail")
-    # houses_df = closest_transports(tube_df, houses_df, "tube")
-    # # houses_df = closest_transports(bus_df, houses_df, "bus")
-    # valid_tubes = set(within_distance_tube['name'])
-    # valid_national_rail = set(within_distance_national_rail['name'])
-    # houses_df["matching_tube_stations"] = houses_df["nearest_tube_stations"].apply(
-    #     lambda stations: [s for s in stations if s in valid_tubes]
-    # )
-    # houses_df["matching_national-rail_stations"] = houses_df["nearest_national-rail_stations"].apply(
-    #         lambda stations: [s for s in stations if s in valid_national_rail]
-    #     )
-    # tube_stations = {
-    #     station
-    #     for stations in houses_df["matching_tube_stations"].to_list()
-    #     for station in stations
-    # }
-    # national_rail_stations = {
-    #         station
-    #         for stations in houses_df["matching_national-rail_stations"].to_list()
-    #         for station in stations
-    #     }
-    # # bus_stations = {
-    # #             station
-    # #             for stations in houses_df["matching_bus_stations"].to_list()
-    # #             for station in stations
-    # #         }
-    # within_distance_tube = within_distance_tube.loc[within_distance_tube["name"].isin(tube_stations)]
-    # within_distance_national_rail = within_distance_national_rail.loc[within_distance_national_rail["name"].isin(national_rail_stations)]
-    # # within_distance_bus = within_distance_bus.loc[within_distance_bus["name"].isin(bus_stations)]
+    destination = transport_locations_options(
+        station_dfs.get("national-rail"),
+        station_dfs.get("tube"),
+        station_dfs.get("bus"),
+        state["spec"]["commute"]["to"],
+        set(station_dfs),
+    )
+    stations_by_mode = {}
+    for mode, stations_df in station_dfs.items():
+        if mode not in distances:
+            continue
+        stations_by_mode[mode], houses_df = transport_gathering(stations_df, houses_df, destination, distances[mode], mode)
+    return destination, houses_df, stations_by_mode
     
-    for mode_requested in modes_requested:
-        transport_gathering(stations_df, user_chosen_destination, transport_distances, mode)
-    transport_gathering(stations_df, user_chosen_destination, transport_distances, mode)
-    modes_transport = {"tube":within_distance_tube, "national-rail":within_distance_national_rail}#, "bus":within_distance_bus}
-    applicable_houses = houses_df[houses_df["matching_tube_stations"].apply(bool) | houses_df["matching_national-rail_stations"].apply(bool)]
-    # boundary_bus = bus_stations & set(within_distance_bus['name'])
-    return user_chosen_destination, applicable_houses, modes_transport
 
+def next_monday_dt():
+    now = datetime.now(timezone.utc)
+    days_ahead = 7 - now.weekday()  # Monday is 0, Sunday is 6
+    next_monday = now + timedelta(days=days_ahead)
 
+    # Set a specific time (e.g., 08:00:00Z) and format for JSON
+    return next_monday.replace(hour=9, minute=0, second=0, microsecond=0)
 
-def journey_time(stations, destination, max_time, tfl_flag =False):
-    valid_stations = {}
-    for station in stations:
+def journey_time(valid_stations, stations, destination, max_time, tfl_flag =False):
+    print("WORKING out commute times for each station")
+    dt = next_monday_dt()
+    for index, station in stations.iterrows():
+        key = (station["name"],destination["name"] )
         if tfl_flag:
-            journey = tfl_travel_time(station["id"], destination)
-        # else:
-        #     use_transitous(station,destination)
+            if key not in TRANSPORT_CACHE:
+                TRANSPORT_CACHE[key] = tfl_travel_time(station["id"], destination["id"], dt, max_time)
+        else:
+            if key not in TRANSPORT_CACHE:
+                print(f"calling transitous for {station}, and the flag is {tfl_flag}")
+                station_coord = f"{station["lat"]},{station["lon"]}"
+                destination_coord = f"{destination["lat"]},{destination["lon"]}"
+                TRANSPORT_CACHE[key] = transitous_travel_time(station_coord, destination_coord, dt.isoformat(), max_time)
 
-        if journey <= max_time:
-            valid_stations[station] = journey
+        journey = TRANSPORT_CACHE[key]
+        if journey:
+            valid_stations[station["name"]] = TRANSPORT_CACHE[key]
     return valid_stations
 
 
@@ -600,37 +611,23 @@ def transport_locations_options(national_rail_df, tube_df, bus_df, destination, 
     print(f"Destination for contains ",destination)
     print(modes)
     for mode, df in mode_dfs.items():
-        print("before if mode is ",mode)
         if mode in modes:
-            print("in if")
-            print(mode)
             similar_stops[mode] =  (
                 df.loc[
                     df["name"].str.contains(destination, case=False, na=False, regex=False),
-                    ["name", "lat", "lon"],
+                    ["id", "name", "lat", "lon"],
                 ]
                 .drop_duplicates(subset="name")
             )
             print(similar_stops[mode])
 
     print(f"similar stops check\n",similar_stops)
-    # MODE_TYPES = {
-    #     "national-rail": "national_rail",
-    #     "tube": "tube",
-    #     # "bus": "bus",
-    # }
-
     options = [
-            {"name": x["name"], "type": mode, "lat": x["lat"], "lon": x["lon"]}
+            {"id": x["id"], "name": x["name"], "type": mode, "lat": x["lat"], "lon": x["lon"]}
             for mode in modes
             if mode in similar_stops
             for x in similar_stops[mode].to_dict("records")
         ]
-    # options = (
-    #     [{"name": x["name"], "type": "national_rail", "lat":x["lat"], "lon":x["lon"]} for x in similar_stops["national-rail"].to_dict("records")]
-    #     + [{"name": x["name"], "type": "rail", "lat":x["lat"], "lon":x["lon"]} for x in similar_stops["tube"].to_dict("records")]
-    #     # + [{"name": x, "type": "bus"} for x in similar_bus]
-    # )
     selected = interrupt({
         "type": "destination_selection",
         "options": options
@@ -677,6 +674,7 @@ def free_data(state):
     spec_set.update({"commute"} if state["spec"]["commute"]else None)
     wanted = spec_set & STAGE_KEYS["free_data"]   # e.g. {"safe", "good_school_ofsted"}
     matched_location = state["matched_location"]
+    modes = normalise_modes(state["allowed_modes"])
     print("wanted")
     filtered_df_crime_safe, filter_by_crime = filter_by_crime_safe(state["df_results"])
     if "safe" in wanted:
@@ -689,15 +687,22 @@ def free_data(state):
         print("commute")
         print(state["spec"]["commute"])
         print(state["allowed_modes"])
-        user_chosen_destination, potential_house_df, modes_transport = transport_filtering(state)
+        houses_df = requested_filter_by_crime if "safe" in wanted else state["df_results"].copy()
+        user_chosen_destination, potential_house_df, modes_transport = transport_filtering(state, houses_df, modes)
         # TODO
         # potential_house_df and update with crime df
         print("MAX TIME IS ", state["spec"]["commute"])
-        journey_time(modes_transport["tube"], user_chosen_destination['selected_destination'],state["spec"]["commute"]["max_minutes"], True)
-        # journey_time(modes_transport["national-rail"], user_chosen_destination['selected_destination'], True)
-        # NATIONAL_RAIL_DF, tube_df, BUS_DF = get_all_station_df()
-        # options = transport_locations_options(NATIONAL_RAIL_DF, tube_df, BUS_DF, state["spec"]["commute"]["to"],state["allowed_modes"] )
-    #     candidates = filter_by_ofsted(candidates, state["spec"]["max_distance_miles"])
+        valid_stations = {}
+        print(modes)
+        for mode in modes:
+            tfl_flag = True if mode == "tube" else False
+            valid_stations = journey_time(valid_stations, modes_transport[mode], user_chosen_destination['selected_destination'],state["spec"]["commute"]["max_minutes"], tfl_flag)
+        for mode, stations_df in modes_transport.items():
+            potential_house_df = filter_homes_df_with_transport(potential_house_df, valid_stations, mode)
+
+        print("COMMUTE FOUND HOMES")
+        print(potential_house_df)
+        print(len(potential_house_df))
     return {"selected_destination":user_chosen_destination, "applicable_transports":modes_transport, "allowed_modes": state["allowed_modes"], "location_results": state["location_results"],"df_results": requested_filter_by_crime, "unfiltered_df_results":filter_by_crime,  "matched_location":state["matched_location"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": ""}
 
 def general_places(state):

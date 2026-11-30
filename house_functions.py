@@ -481,11 +481,14 @@ def get_all_national_data():
 
 TFL_DES_API = "https://api.tfl.gov.uk/Journey/JourneyResults/"
 
-def tfl_travel_time(station, destination):
+def tfl_travel_time(station, destination, next_monday, max_time):
     durations = []
     url = f"{TFL_DES_API}{station}/to/{destination}"
 
     params = {
+        "date": next_monday.strftime("%Y%m%d"),
+        "time": next_monday.strftime("%H%M"),
+        "timeIs": "Arriving",
         "app_key": TFL_API_KEY,
     }
 
@@ -493,9 +496,44 @@ def tfl_travel_time(station, destination):
     response.raise_for_status()
 
     data = response.json()
-    durations =[journey.get(["duration"]) for journey in data.get["journeys"] if journey.get(["duration"])]
+    journeys_found = data.get("journeys")
+    if not journeys_found:
+        return None
+    durations =[journey.get("duration") for journey in journeys_found if journey.get("duration")is not None and journey.get("duration") <= max_time]
     return min(durations) if len(durations) else None
-    
+
+
+def transitous_travel_time(station_coor, destination_coor, next_monday, max_time):
+    url = f"{TRANSITOUS_BASE}/api/v6/plan"
+
+    params = {
+        "fromPlace": station_coor,
+        "toPlace": destination_coor,
+        "time": next_monday,
+        "arriveBy": "true",
+        "numItineraries": 3,
+        "maxTransfers":3,
+        "maxTravelTime":max_time,
+    }
+    print("doing transitous call")
+    print(station_coor)
+    print(destination_coor)
+    print(url)
+    print(params)
+    response = requests.get(
+        url,
+        params=params,
+        headers=TRANSITOUS_HEADERS
+    )
+    response.raise_for_status()
+    data = response.json()
+    journeys_found = data["itineraries"]
+    if not journeys_found:
+        return None
+    durations = [journey["duration"] / 60 for journey in journeys_found if journey.get("duration") is not None ]
+    print("transitous times are ", durations)
+    return min(durations) if len(durations) else None
+
 
 def get_tfl_data(modes):
     all_stops = []
@@ -527,7 +565,7 @@ def sort_national_rail():
     return pd.DataFrame([
         {
             "name": station["name"],
-            "crs_code": station["crsCode"],
+            "id": station["crsCode"],
             "postcode": station["address"]["postcode"],
             "lat": station["location"]["latitude"],
             "lon": station["location"]["longitude"],
