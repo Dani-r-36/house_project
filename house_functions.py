@@ -463,7 +463,7 @@ def get_houses_postcode(filtered_df):
 
 """Transport links"""
 NATIONAL_RAIL_API = f"https://api1.raildata.org.uk/1010-nationalrail-knowledgebase-stations-feed-_json_---production5_0/stations"
-TFL_API = f"https://api.tfl.gov.uk/StopPoint/Mode/"
+TFL_DATA_API = f"https://api.tfl.gov.uk/StopPoint/Mode/"
 NATIONAL_RAIL_API_KEY = os.getenv('NATIONAL_RAIL_KEY')
 TFL_API_KEY = os.getenv('TFL_API_KEY')
 def get_all_national_data():
@@ -479,11 +479,29 @@ def get_all_national_data():
         print(f"Error {response.status_code}: {response.text}")
         return None
 
+TFL_DES_API = "https://api.tfl.gov.uk/Journey/JourneyResults/"
+
+def tfl_travel_time(station, destination):
+    durations = []
+    url = f"{TFL_DES_API}{station}/to/{destination}"
+
+    params = {
+        "app_key": TFL_API_KEY,
+    }
+
+    response = requests.get(url, params=params)
+    response.raise_for_status()
+
+    data = response.json()
+    durations =[journey.get(["duration"]) for journey in data.get["journeys"] if journey.get(["duration"])]
+    return min(durations) if len(durations) else None
+    
+
 def get_tfl_data(modes):
     all_stops = []
     page = 1
     while True:
-        url = f"{TFL_API}{modes}"
+        url = f"{TFL_DATA_API}{modes}"
         params = {
             "app_key": TFL_API_KEY,
             "page": page,
@@ -534,13 +552,16 @@ def stops_to_df(stops):
         for stop in stops
     ])
 
-def get_all_station_df():
-    rail_stops = get_tfl_data("tube,overground,elizabeth-line,dlr,tram")
+def get_all_station_df(modes):
+    national_rail_df, tube_df, bus_df = None, None, None
+    if "tube" in modes:
+        rail_stops = get_tfl_data("tube,overground,elizabeth-line,dlr,tram")
+        tube_df = stops_to_df(rail_stops)
     # bus_stops = get_tfl_data("bus")
-    rail_df = stops_to_df(rail_stops)
     # bus_df = stops_to_df(bus_stops)
-    national_rail_df = sort_national_rail()
-    return national_rail_df, rail_df, None
+    if "national-rail" in modes:
+        national_rail_df = sort_national_rail()
+    return national_rail_df, tube_df, bus_df
 
 
 TRANSITOUS_BASE = "https://api.transitous.org"

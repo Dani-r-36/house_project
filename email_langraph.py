@@ -14,7 +14,8 @@ from typing_extensions import TypedDict
 import requests
 import json
 import geopy.distance
-
+from sklearn.neighbors import BallTree
+import numpy as np
 
 from itertools import islice
 import pandas as pd
@@ -35,6 +36,7 @@ from house_functions import (
     crime_calcualtion_per_year,
     create_police_force_df,
     get_all_station_df,
+    tfl_travel_time,
     TRANSPORT_60_MIN,
     EFC_BASE_URL
 )
@@ -108,6 +110,7 @@ DEFAULT_COMMUTE_MINUTES = 60
 class State(TypedDict):
     allowed_modes: list[str] | None
     selected_destination : str | None
+    applicable_transports: dict
     user_search: str
     spec: dict
     location_results: list
@@ -486,11 +489,33 @@ def applicable_stations(transport_df, destination_detail):
     ]
     return transport_df
 
+def transport_gathering(stations_df, user_chosen_destination, transport_distances, mode):
+    final_station_df = applicable_stations(stations_df, user_chosen_destination['selected_destination'])
+    # bus_df = applicable_stations(national_rail_df, state["selected_destination"])
+    print("applciatable mode")
+    within_distance_stations = final_station_df.loc[final_station_df["distance_to_destination"]<= transport_distances[mode]]
+    print(within_distance_stations)
+    houses_df = closest_transports(stations_df, houses_df, mode)
+    valid_station = set(within_distance_stations['name'])
+    houses_df[f"matching_{mode}_stations"] = houses_df[f"nearest_{mode}_stations"].apply(
+        lambda stations: [s for s in stations if s in valid_station]
+    )
+    stations_names = {
+        station
+        for stations in houses_df[f"matching_{mode}_stations"].to_list()
+        for station in stations
+    }
+    within_distance_stations = within_distance_stations.loc[within_distance_stations["name"].isin(stations_names)]
+    return within_distance_stations
+
+
 def transport_filtering(state):
     # SET LIMIT OF TIME 180MINS
     transport_distances = {}
-    national_rail_df, rail_df, bus_df = get_all_station_df()
-    user_chosen_destination = transport_locations_options(national_rail_df, rail_df, bus_df, state["spec"]["commute"]["to"],state["allowed_modes"])
+    modes_requested = state["allowed_modes"]
+    modes_requested = set(modes_requested) - {'dlr', 'overground', 'elizabeth-line'}
+    national_rail_df, tube_df, bus_df = get_all_station_df()
+    user_chosen_destination = transport_locations_options(national_rail_df, tube_df, bus_df, state["spec"]["commute"]["to"],modes_requested)
     max_time = state["spec"]["commute"]["max_minutes"]
     transport_distances = {
         mode: calculate_radius(TRANSPORT_60_MIN[mode], max_time)
@@ -499,22 +524,76 @@ def transport_filtering(state):
     }
     print(f"selected_destination\n", user_chosen_destination)
 
-    final_national_rail_df = applicable_stations(national_rail_df, user_chosen_destination['selected_destination'])
-    final_rail_df = applicable_stations(rail_df, user_chosen_destination['selected_destination'])
-    # bus_df = applicable_stations(national_rail_df, state["selected_destination"])
-    print("applciatable tube")
-    print(final_rail_df.loc[final_rail_df["distance_to_destination"]<= transport_distances['tube']])
-    print("national trains")
-    print(final_national_rail_df.loc[final_national_rail_df["distance_to_destination"]<= transport_distances['national-rail']])
-    return{ "selected_destination":user_chosen_destination}
+    # final_national_rail_df = applicable_stations(national_rail_df, user_chosen_destination['selected_destination'])
+    # final_tube_df = applicable_stations(tube_df, user_chosen_destination['selected_destination'])
+    # # bus_df = applicable_stations(national_rail_df, state["selected_destination"])
+    # print("applciatable tube")
+    # within_distance_tube = final_tube_df.loc[final_tube_df["distance_to_destination"]<= transport_distances['tube']]
+    # print(within_distance_tube)
+    # print("national trains")
+    # within_distance_national_rail = final_national_rail_df.loc[final_national_rail_df["distance_to_destination"]<= transport_distances['national-rail']]
+    # print(within_distance_national_rail)
+    # print("bus")
+    # # within_distance_bus = final_bus_df.loc[final_bus_df["distance_to_destination"]<= transport_distances['bus']]
+    # # print(within_distance_bus)
+    # houses_df = closest_transports(national_rail_df, state["df_results"], "national-rail")
+    # houses_df = closest_transports(tube_df, houses_df, "tube")
+    # # houses_df = closest_transports(bus_df, houses_df, "bus")
+    # valid_tubes = set(within_distance_tube['name'])
+    # valid_national_rail = set(within_distance_national_rail['name'])
+    # houses_df["matching_tube_stations"] = houses_df["nearest_tube_stations"].apply(
+    #     lambda stations: [s for s in stations if s in valid_tubes]
+    # )
+    # houses_df["matching_national-rail_stations"] = houses_df["nearest_national-rail_stations"].apply(
+    #         lambda stations: [s for s in stations if s in valid_national_rail]
+    #     )
+    # tube_stations = {
+    #     station
+    #     for stations in houses_df["matching_tube_stations"].to_list()
+    #     for station in stations
+    # }
+    # national_rail_stations = {
+    #         station
+    #         for stations in houses_df["matching_national-rail_stations"].to_list()
+    #         for station in stations
+    #     }
+    # # bus_stations = {
+    # #             station
+    # #             for stations in houses_df["matching_bus_stations"].to_list()
+    # #             for station in stations
+    # #         }
+    # within_distance_tube = within_distance_tube.loc[within_distance_tube["name"].isin(tube_stations)]
+    # within_distance_national_rail = within_distance_national_rail.loc[within_distance_national_rail["name"].isin(national_rail_stations)]
+    # # within_distance_bus = within_distance_bus.loc[within_distance_bus["name"].isin(bus_stations)]
+    
+    for mode_requested in modes_requested:
+        transport_gathering(stations_df, user_chosen_destination, transport_distances, mode)
+    transport_gathering(stations_df, user_chosen_destination, transport_distances, mode)
+    modes_transport = {"tube":within_distance_tube, "national-rail":within_distance_national_rail}#, "bus":within_distance_bus}
+    applicable_houses = houses_df[houses_df["matching_tube_stations"].apply(bool) | houses_df["matching_national-rail_stations"].apply(bool)]
+    # boundary_bus = bus_stations & set(within_distance_bus['name'])
+    return user_chosen_destination, applicable_houses, modes_transport
 
 
 
-def transport_locations_options(national_rail_df, rail_df, bus_df, destination, modes):
+def journey_time(stations, destination, max_time, tfl_flag =False):
+    valid_stations = {}
+    for station in stations:
+        if tfl_flag:
+            journey = tfl_travel_time(station["id"], destination)
+        # else:
+        #     use_transitous(station,destination)
+
+        if journey <= max_time:
+            valid_stations[station] = journey
+    return valid_stations
+
+
+def transport_locations_options(national_rail_df, tube_df, bus_df, destination, modes):
     destination = destination.lower().replace("station", "")
     mode_dfs = {
         "national-rail": national_rail_df,
-        "tube": rail_df,
+        "tube": tube_df,
         # "bus": bus_df,
     }
     similar_stops = {}
@@ -535,11 +614,23 @@ def transport_locations_options(national_rail_df, rail_df, bus_df, destination, 
             print(similar_stops[mode])
 
     print(f"similar stops check\n",similar_stops)
-    options = (
-        [{"name": x["name"], "type": "national_rail", "lat":x["lat"], "lon":x["lon"]} for x in similar_stops["national-rail"].to_dict("records")]
-        + [{"name": x["name"], "type": "rail", "lat":x["lat"], "lon":x["lon"]} for x in similar_stops["tube"].to_dict("records")]
-        # + [{"name": x, "type": "bus"} for x in similar_bus]
-    )
+    # MODE_TYPES = {
+    #     "national-rail": "national_rail",
+    #     "tube": "tube",
+    #     # "bus": "bus",
+    # }
+
+    options = [
+            {"name": x["name"], "type": mode, "lat": x["lat"], "lon": x["lon"]}
+            for mode in modes
+            if mode in similar_stops
+            for x in similar_stops[mode].to_dict("records")
+        ]
+    # options = (
+    #     [{"name": x["name"], "type": "national_rail", "lat":x["lat"], "lon":x["lon"]} for x in similar_stops["national-rail"].to_dict("records")]
+    #     + [{"name": x["name"], "type": "rail", "lat":x["lat"], "lon":x["lon"]} for x in similar_stops["tube"].to_dict("records")]
+    #     # + [{"name": x, "type": "bus"} for x in similar_bus]
+    # )
     selected = interrupt({
         "type": "destination_selection",
         "options": options
@@ -550,6 +641,34 @@ def transport_locations_options(national_rail_df, rail_df, bus_df, destination, 
     return {
         "selected_destination": selected
     }
+
+def closest_transports(transport_df, houses_df, transport_type):
+    transport_coords = np.radians(
+        transport_df[["lat", "lon"]].to_numpy()
+    )
+    tree = BallTree(transport_coords, metric="haversine")
+    house_coords = np.radians(
+        houses_df[["latitude", "longitude"]].to_numpy()
+    )
+
+    radius_km = 2
+    radius_radians = radius_km / 6371
+
+    indices, distances = tree.query_radius(
+        house_coords,
+        r=radius_radians,
+        return_distance=True,
+        sort_results=True
+    )
+    houses_df[f"nearest_{transport_type}_stations"] = [
+        transport_df.iloc[idx]["name"].tolist()
+        for idx in indices
+    ]
+    houses_df[f"{transport_type}_station_distances_km"] = [
+        [round(dist * 6371, 2) for dist in distances]
+        for distances in distances
+    ]
+    return houses_df
 
 def free_data(state):
     print(f"free_data_node:")
@@ -570,11 +689,16 @@ def free_data(state):
         print("commute")
         print(state["spec"]["commute"])
         print(state["allowed_modes"])
-        transport_filtering(state)
-        # NATIONAL_RAIL_DF, RAIL_DF, BUS_DF = get_all_station_df()
-        # options = transport_locations_options(NATIONAL_RAIL_DF, RAIL_DF, BUS_DF, state["spec"]["commute"]["to"],state["allowed_modes"] )
+        user_chosen_destination, potential_house_df, modes_transport = transport_filtering(state)
+        # TODO
+        # potential_house_df and update with crime df
+        print("MAX TIME IS ", state["spec"]["commute"])
+        journey_time(modes_transport["tube"], user_chosen_destination['selected_destination'],state["spec"]["commute"]["max_minutes"], True)
+        # journey_time(modes_transport["national-rail"], user_chosen_destination['selected_destination'], True)
+        # NATIONAL_RAIL_DF, tube_df, BUS_DF = get_all_station_df()
+        # options = transport_locations_options(NATIONAL_RAIL_DF, tube_df, BUS_DF, state["spec"]["commute"]["to"],state["allowed_modes"] )
     #     candidates = filter_by_ofsted(candidates, state["spec"]["max_distance_miles"])
-    return {"allowed_modes": state["allowed_modes"], "location_results": state["location_results"],"df_results": requested_filter_by_crime, "unfiltered_df_results":filter_by_crime,  "matched_location":state["matched_location"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": ""}
+    return {"selected_destination":user_chosen_destination, "applicable_transports":modes_transport, "allowed_modes": state["allowed_modes"], "location_results": state["location_results"],"df_results": requested_filter_by_crime, "unfiltered_df_results":filter_by_crime,  "matched_location":state["matched_location"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": ""}
 
 def general_places(state):
     print(f"general_places:")
@@ -845,6 +969,7 @@ if submitted:
                     "user_search": user_search,
                     "allowed_modes": allowed_modes or None,
                     "selected_destination": "",
+                    "applicable_transports": {},
                     "location_results": [], 
                     "matched_location": "", 
                     "df_results": [], 
