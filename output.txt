@@ -1,0 +1,11 @@
+education: school, primary_school, secondary_school, nursery, sixth_form, university, library, tutoring
+food: restaurant, cafe, coffee_shop, bakery, pub, bar, takeaway, fast_food, fine_dining, brunch, dessert, food_delivery
+cuisine: indian, chinese, italian, pizza, japanese, sushi, ramen, thai, vietnamese, korean, turkish, greek, lebanese, middle_eastern, mediterranean, mexican, french, spanish, african, brazilian, american, burger, bbq, steakhouse, seafood, vegan, vegetarian, fish_and_chips, chicken_shop, kebab, caribbean, peri_peri
+shopping: supermarket, grocery, convenience_store, market, butcher, greengrocer, bookshop, shopping_mall, department_store, clothing, hardware, furniture, electronics, pet_shop, florist, off_licence, bike_shop
+transport: tube, train_station, light_rail, any_station, bus_stop, bus_station, transit_station, airport, taxi, ev_charging, parking, petrol_station
+health: gp, dentist, hospital, pharmacy, physio, vet, optician, gym, swimming_pool, yoga, spa
+leisure: park, playground, dog_park, garden, sports_centre, golf, cinema, theatre, museum, art_gallery, nightclub, bowling, community_centre, tourist_attraction
+worship: church, mosque, hindu_temple, synagogue, place_of_worship
+services: bank, atm, post_office, police_station, fire_station, laundrette, hairdresser, estate_agent, cemetery, co_working
+brand: morleys, pepes, nandos, kfc, mcdonalds, greggs, pret, gails, costa, starbucks, wetherspoons, franco_manca, tesco, sainsburys, waitrose, aldi, lidl, marks_spencer, co_op, boots, puregym, gym_group, david_lloyd
+data (non-search): safe, violence_low, commute, quiet, clean_air, fast_broadband, low_deprivation, affordable, energy_efficient, property, green, clean

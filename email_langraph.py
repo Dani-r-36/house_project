@@ -40,6 +40,11 @@ from house_functions import (
     get_tfl_data,
     sort_national_rail,
     tfl_travel_time,
+    cluster_houses,
+    build_green_space_query,
+    green_space_clusters,
+    fetch_overpass,
+    air_pollution,
     transitous_travel_time,
     TRANSPORT_60_MIN,
     EFC_BASE_URL
@@ -132,7 +137,10 @@ class State(TypedDict):
     area_insight: str
     # event: str
 
-# FIRST_PARSER_PROMPT = """You convert a house-hunting request into JSON.
+
+
+
+# PARSER_PROMPT = """You convert a house-hunting request into JSON.
 # Reply with one JSON object only. No explanation, no markdown, no code fences.
 
 # Fields:
@@ -141,127 +149,85 @@ class State(TypedDict):
 #   Each string must be copied exactly from the allowed keys below.
 #   If nothing fits, use the user's own short word instead.
 #   Only include what the user asked for.
-#   if specific brand amenities are requested, use the brand key, not the generic word.
-# - "max_distance_miles": a number.
+# - "commute": {"to": "<place>", "max_minutes": <number>} if the user wants to commute somewhere, otherwise null.
+#   If they give no time, use 60 and if not a multiple of 15, round down to a multiple of 15. Never put commuting in "amenities".
+# - "property": {"epc_ratings": <list of ratings>, "min_floor_area_sqft": <number>, "max_floor_area_sqft": <number>} if the user specifies EPC or floor-area requirements, otherwise null.
+#   "epc_ratings" is a list of acceptable EPC ratings, using only A, B, C, D, E, F or G.
+#   "min_floor_area_sqft" is the minimum floor area in square feet, or null if no minimum is specified.
+#   "max_floor_area_sqft" is the maximum floor area in square feet, or null if no maximum is specified.
+# - "green": a bool, True if they want green spaces near, False if they don't want or don't specify.
+# - "air": a string, 'clean' if they want low/good air pollution level, 'ok' if they want medium, okay, tolerable air quality, None if they don't specify.
+# - "max_distance_miles": a number, how far the amenities may be from the house.
 #   If the user states a distance, use it.
 #   "walking distance" -> 0.5
 #   "nearby", "close" or "local" -> 1.0
 #   Nothing said -> 2.0
+#   This does not apply to the commute.
 
 # Rules:
-# - Safety wishes ("safe", "low crime", "not dodgy") go in amenities as "safe".
-# - Good, top or outstanding schools -> "good_school_ofsted". Plain schools -> "school".
+# - A safe area, low crime or "not dodgy" -> "safe". Violent or knife crime specifically -> "violence_low".
+# - A quiet or peaceful area -> "quiet". Clean air or low pollution -> "clean_air".
+# - Energy efficient or cheap to heat -> "energy_efficient".
+# - Schools, including "good" or "top" schools -> "school".
 # - A cuisine replaces the generic word: "vietnamese restaurants" -> "vietnamese", not "restaurant".
 # - Named chains use their brand key: "Morley's" -> "morleys", "Pepe's Piri Piri" -> "pepes".
+# - "Bank station" or "the City" is a commute destination, never the amenity "bank".
+# - EPC ratings: A is the best rating and G is the worst rating.
+# - If the user requests an exact EPC rating, only include that rating in "epc_ratings".
+# - If the user requests an EPC rating or better, include that rating and every better rating in "epc_ratings".
+#   For example, "EPC C or above" -> ["A", "B", "C"].
+# - If the user requests a range of EPC ratings, include every rating within that range.
+#   For example, "EPC B to D" -> ["B", "C", "D"].
+# - If no EPC rating is requested, use an empty list for "epc_ratings".
+# - Floor area must always be returned in square feet, regardless of the unit used in the request. If no units provided, assume given in square feet.
+# - Convert square metres to square feet using 1 square metre = 10.7639 square feet. Round the result to the nearest whole number.
+# - "at least", "minimum" or "over" a specified floor area -> "min_floor_area_sqft".
+# - "at most", "maximum" or "under" a specified floor area -> "max_floor_area_sqft".
+# - if only value for floor area and no variable to assume max or min -> "min_floor_area_sqft".
+# - If no floor-area requirement is specified, use null for both floor-area values.
+# - Number of rooms returned in int, regardless of format given by request. 
+# - "at least", "minimum" or "over" a specified number or rooms -> "min_rooms".
+# - "at most", "maximum" or "under" a specified number or rooms -> "max_rooms".
+# - if only value for number of rooms and no variable to assume max or min -> "min_rooms".
+# - If the user does not request any EPC or floor-area requirements, return "property": null.
+# - Always include "property" in the JSON response, even when its value is null.
+# - Always include "green" in the JSON response, even when its value is null. Just default it as False.
+# - Always include "air" in the JSON response, even when its value is null. Just default it as None.
 # - Use lower-case JSON values: true, false, null.
 
 # Allowed keys, by group:
 # <<KEYS>>
 
 # Example 1
-# Request: I want to find a house in Croydon, London with good schools, restaurants and parks nearby.
-# Answer: {"area": "Croydon, London", "amenities": ["good_school_ofsted", "restaurant", "park"], "max_distance_miles": 1.0}
+# Request: I want to find a house in Croydon, London with schools, restaurants and parks nearby.
+# Answer: {"area": "Croydon, London", "amenities": ["school", "restaurant", "park"], "commute": null, "property": null, "green":true, "air":null, "max_distance_miles": 1.0}
 
 # Example 2
 # Request: Looking in Merton, London for vietnamese restaurants, Pepe's Piri Piri and Morley's within 0.5 miles, good schools, and most importantly a safe area.
-# Answer: {"area": "Merton, London", "amenities": ["vietnamese", "pepes", "morleys", "good_school_ofsted", "safe"], "max_distance_miles": 0.5}
+# Answer: {"area": "Merton, London", "amenities": ["vietnamese", "pepes", "morleys", "school", "safe"], "commute": null, "property": null, "green":false, "air":null, "max_distance_miles": 0.5}
 
 # Example 3
-# Request: Somewhere with a tube station and a gym, not too pricey.
-# Answer: {"area": null, "amenities": ["tube", "gym", "affordable"], "max_distance_miles": 2.0}
+# Request: Somewhere with a tube station and a gym on a quiet street.
+# Answer: {"area": null, "amenities": ["tube", "gym", "quiet"], "commute": null, "property": null, "green":False, "air":None, "max_distance_miles": 2.0}
 
 # Example 4
+# Request: Clapham, London, cafes within walking distance and under 45 minutes to Canary Wharf, low pollution.
+# Answer: {"area": "Clapham, London", "amenities": ["cafe", "clean_air"], "commute": {"to": "Canary Wharf", "max_minutes": 45}, "property": null, "green":false, "air":"good", "max_distance_miles": 0.5}
+
+# Example 5
 # Request: Zzzz
-# Answer: {"area": null, "amenities": [], "max_distance_miles": 2.0}
+# Answer: {"area": null, "amenities": [], "commute": null, "property": null, "green":False, "air":None, "max_distance_miles": 2.0}
+
+# Example 6
+# Request: Merton, London, EPC C or above and at least 800 sq ft and 2 rooms.
+# Answer: {"area": "Merton, London", "amenities": [], "commute": null, "property": {"epc_ratings": ["A", "B", "C"], "min_floor_area_sqft": 800, "max_floor_area_sqft": null, "min_rooms":2, "max_rooms":null }, "green":false, "air":null, "max_distance_miles": 2.0}
+
+# Example 7
+# Request: Somewhere with a tube station and a gym on a quiet street, with green spaces and good quality air.
+# Answer: {"area": null, "amenities": ["tube", "gym", "quiet", "clean_air"], "commute": null, "property": null, "green":true, "air":"good", "max_distance_miles": 2.0}
 
 # Request: <<QUERY>>
 # Answer:"""
-
-
-# def build_parser_prompt(query: str) -> str:
-#     return FIRST_PARSER_PROMPT.replace("<<KEYS>>", prompt_key_list()).replace("<<QUERY>>", query.strip())
-
-
-# def parse_query(raw: str) -> dict:
-#     """Turn the model's reply into a clean spec. Never raises; falls back to defaults."""
-#     default = {"area": None, "amenities": [], "max_distance_miles": 2.0}
-#     try:
-#         data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
-#     except ValueError:
-#         return default
-#     if not isinstance(data, dict):
-#         return default
-
-#     amenities = []
-#     for term in data.get("amenities") or []:
-#         key = resolve(str(term))          # maps synonyms, drops unknown words
-#         if key and key not in amenities:
-#             amenities.append(key)
-
-#     try:
-#         dist = float(data.get("max_distance_miles", 2.0))
-#     except (TypeError, ValueError):
-#         dist = 2.0
-
-#     return {
-#         "area": data.get("area") or None,
-#         "amenities": amenities,
-#         "max_distance_miles": min(max(dist, 0.1), 10.0),
-#     }
-
-PARSER_PROMPT = """You convert a house-hunting request into JSON.
-Reply with one JSON object only. No explanation, no markdown, no code fences.
-
-Fields:
-- "area": the place the user wants to live, e.g. "Merton, London". Use null if none is given.
-- "amenities": a list of strings, one per thing the user wants nearby or true of the area.
-  Each string must be copied exactly from the allowed keys below.
-  If nothing fits, use the user's own short word instead.
-  Only include what the user asked for.
-- "commute": {"to": "<place>", "max_minutes": <number>} if the user wants to commute somewhere, otherwise null.
-  If they give no time, use 60 and if not a multiple of 15, round down to a multiple of 15. Never put commuting in "amenities".
-- "max_distance_miles": a number, how far the amenities may be from the house.
-  If the user states a distance, use it.
-  "walking distance" -> 0.5
-  "nearby", "close" or "local" -> 1.0
-  Nothing said -> 2.0
-  This does not apply to the commute.
-
-Rules:
-- A safe area, low crime or "not dodgy" -> "safe". Violent or knife crime specifically -> "violence_low".
-- A quiet or peaceful area -> "quiet". Clean air or low pollution -> "clean_air".
-- Energy efficient or cheap to heat -> "energy_efficient".
-- Schools, including "good" or "top" schools -> "school".
-- A cuisine replaces the generic word: "vietnamese restaurants" -> "vietnamese", not "restaurant".
-- Named chains use their brand key: "Morley's" -> "morleys", "Pepe's Piri Piri" -> "pepes".
-- "Bank station" or "the City" is a commute destination, never the amenity "bank".
-- Use lower-case JSON values: true, false, null.
-
-Allowed keys, by group:
-<<KEYS>>
-
-Example 1
-Request: I want to find a house in Croydon, London with schools, restaurants and parks nearby.
-Answer: {"area": "Croydon, London", "amenities": ["school", "restaurant", "park"], "commute": null, "max_distance_miles": 1.0}
-
-Example 2
-Request: Looking in Merton, London for vietnamese restaurants, Pepe's Piri Piri and Morley's within 0.5 miles, good schools, and most importantly a safe area.
-Answer: {"area": "Merton, London", "amenities": ["vietnamese", "pepes", "morleys", "school", "safe"], "commute": null, "max_distance_miles": 0.5}
-
-Example 3
-Request: Somewhere with a tube station and a gym on a quiet street.
-Answer: {"area": null, "amenities": ["tube", "gym", "quiet"], "commute": null, "max_distance_miles": 2.0}
-
-Example 4
-Request: Clapham, London, cafes within walking distance and under 45 minutes to Canary Wharf, low pollution.
-Answer: {"area": "Clapham, London", "amenities": ["cafe", "clean_air"], "commute": {"to": "Canary Wharf", "max_minutes": 45}, "max_distance_miles": 0.5}
-
-Example 5
-Request: Zzzz
-Answer: {"area": null, "amenities": [], "commute": null, "max_distance_miles": 2.0}
-
-Request: <<QUERY>>
-Answer:"""
 
 
 def key_list() -> str:
@@ -273,48 +239,51 @@ def key_list() -> str:
     return "\n".join(f"{g}: {', '.join(ks)}" for g, ks in groups.items())
 
 
-def build_parser_prompt(query: str) -> str:
-    return PARSER_PROMPT.replace("<<KEYS>>", key_list()).replace("<<QUERY>>", query.strip())
+# def build_parser_prompt(query: str) -> str:
+#     return PARSER_PROMPT.replace("<<KEYS>>", key_list()).replace("<<QUERY>>", query.strip())
 
 
-def parse_query(raw: str) -> dict:
-    """Turn the model's reply into a clean spec. Never raises; falls back to defaults."""
-    default = {"area": None, "amenities": [], "commute": None,
-               "max_distance_miles": DEFAULT_DISTANCE}
-    try:
-        data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
-    except ValueError:
-        return default
-    if not isinstance(data, dict):
-        return default
+# def parse_query(raw: str) -> dict:
+#     """Turn the model's reply into a clean spec. Never raises; falls back to defaults."""
+#     default = {"area": None, "amenities": [], "commute": None,
+#                "max_distance_miles": DEFAULT_DISTANCE}
+#     try:
+#         data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+#     except ValueError:
+#         return default
+#     if not isinstance(data, dict):
+#         return default
 
-    amenities = []
-    for term in data.get("amenities") or []:
-        key = resolve(str(term))          # maps synonyms, drops unknown words
-        if key and key not in FIELD_KEYS and key not in amenities:
-            amenities.append(key)
+#     amenities = []
+#     for term in data.get("amenities") or []:
+#         key = resolve(str(term))          # maps synonyms, drops unknown words
+#         if key and key not in FIELD_KEYS and key not in amenities:
+#             amenities.append(key)
 
-    commute = None
-    c = data.get("commute")
-    if isinstance(c, dict) and c.get("to"):
-        try:
-            minutes = int(c.get("max_minutes", DEFAULT_COMMUTE_MINUTES))
-        except (TypeError, ValueError):
-            minutes = DEFAULT_COMMUTE_MINUTES
-        commute = {"to": str(c["to"]).strip(), "max_minutes": min(max(minutes, 5), 180)}
+#     commute = None
+#     c = data.get("commute")
+#     if isinstance(c, dict) and c.get("to"):
+#         try:
+#             minutes = int(c.get("max_minutes", DEFAULT_COMMUTE_MINUTES))
+#         except (TypeError, ValueError):
+#             minutes = DEFAULT_COMMUTE_MINUTES
+#         commute = {"to": str(c["to"]).strip(), "max_minutes": min(max(minutes, 5), 180)}
 
-    try:
-        dist = float(data.get("max_distance_miles", DEFAULT_DISTANCE))
-    except (TypeError, ValueError):
-        dist = DEFAULT_DISTANCE
+#     try:
+#         dist = float(data.get("max_distance_miles", DEFAULT_DISTANCE))
+#     except (TypeError, ValueError):
+#         dist = DEFAULT_DISTANCE
+#     return {
+#         "area": data.get("area") or None,
+#         "amenities": amenities,
+#         "commute": commute,
+#         "property": data.get("property"),
+#         "green": data.get("green"),
+#         "air": data.get("air"),
+#         "max_distance_miles": min(max(dist, 0.1), 10.0),
+#     }
 
-    return {
-        "area": data.get("area") or None,
-        "amenities": amenities,
-        "commute": commute,
-        "max_distance_miles": min(max(dist, 0.1), 10.0),
-    }
-
+from parse_query import build_parser_prompt, parse_query
 
 class AreaGathererAgent:
     def location_check(self, state: State, max_retries: int = 3):
@@ -528,6 +497,9 @@ def filter_homes_df_with_transport(houses_df, valid_transports, mode):
     houses_df[matching_col] = houses_df[f"nearest_{mode}_stations"].apply(
         lambda stations: [s for s in stations if s in valid_transports]
     )
+    houses_df = houses_df.loc[
+        houses_df[matching_col].map(lambda stations: len(stations) > 0)
+    ].copy()
     return houses_df
 
 def transport_gathering(stations_df, houses_df, destination, max_distance, mode):
@@ -592,7 +564,7 @@ def journey_time(valid_stations, stations, destination, max_time, tfl_flag =Fals
                 print(f"calling transitous for {station}, and the flag is {tfl_flag}")
                 station_coord = f"{station["lat"]},{station["lon"]}"
                 destination_coord = f"{destination["lat"]},{destination["lon"]}"
-                TRANSPORT_CACHE[key] = transitous_travel_time(station_coord, destination_coord, dt.isoformat(), max_time)
+                # TRANSPORT_CACHE[key] = transitous_travel_time(station_coord, destination_coord, dt.isoformat(), max_time)
 
         journey = TRANSPORT_CACHE[key]
         if journey:
@@ -667,30 +639,81 @@ def closest_transports(transport_df, houses_df, transport_type):
     ]
     return houses_df
 
+def epc_filtering(epc_details, house_df):
+    print("epc_filtering function")
+    print(epc_details)
+    epc_rating = epc_details.get("epc_ratings")
+    max_floor_area = epc_details.get('max_floor_area_sqft')
+    min_floor_area = epc_details.get('min_floor_area_sqft')
+    min_rooms = epc_details.get('min_rooms')
+    max_rooms = epc_details.get('max_rooms')
+    mask = pd.Series(True, index=house_df.index)
+
+    if epc_rating:
+        mask &= house_df["energy_band"].isin(epc_rating)
+    if min_floor_area is not None:
+        mask &= house_df["floor_area"] >= min_floor_area
+    if max_floor_area is not None:
+        mask &= house_df["floor_area"] <= max_floor_area
+    if min_rooms is not None:
+        mask &= house_df["rooms"] >= min_rooms
+    if max_rooms is not None:
+        mask &= house_df["rooms"] <= max_rooms
+
+    return house_df.loc[mask]
+
+def green_space_pollution(filtering_home_df_copy):
+    filtering_home_df_copy = filtering_home_df_copy.dropna(subset=["longitude", "latitude"])
+    houses_clustered, clusters = cluster_houses(
+        filtering_home_df_copy,
+        eps=100,
+        min_samples=3
+    )
+    query = build_green_space_query(clusters, radius=500)
+    output = fetch_overpass(query)
+    results_df = green_space_clusters(clusters, output)
+
+    results_df[["pm25", "no2"]] = results_df.apply(
+        lambda row: air_pollution(row["latitude"], row["longitude"]),
+        axis=1,
+        result_type="expand",
+    )
+
+    houses_clustered = houses_clustered.merge(
+        results_df[["cluster", "green_space_count", "pm25", "no2"]],
+        on="cluster",
+        how="left"
+    )
+    return houses_clustered
+
 def free_data(state):
     print(f"free_data_node:")
     requested_filter_by_crime = None
+    filter_by_crime = None
+    user_chosen_destination = None
+    modes_transport = None
     spec_set = set(state["spec"]["amenities"])
-    spec_set.update({"commute"} if state["spec"]["commute"]else None)
+    spec_set.update({"commute"} if state["spec"]["commute"]else {})
+    spec_set.update({"property"} if state["spec"]["property"]else {})
+    spec_set.update({"green"} if state["spec"]["green"]else {})
+    spec_set.update({"air"} if state["spec"]["air"]else {})
     wanted = spec_set & STAGE_KEYS["free_data"]   # e.g. {"safe", "good_school_ofsted"}
     matched_location = state["matched_location"]
-    modes = normalise_modes(state["allowed_modes"])
-    print("wanted")
-    filtered_df_crime_safe, filter_by_crime = filter_by_crime_safe(state["df_results"])
+    modes = normalise_modes(state["allowed_modes"]) if state["allowed_modes"] else None
+    filtering_home_df_copy = state["df_results"].copy()
+    print(f"WANTED LIST\n{wanted}")
     if "safe" in wanted:
         print("call police data")
-        requested_filter_by_crime = filtered_df_crime_safe
-        print(requested_filter_by_crime)
-    else:
-        requested_filter_by_crime = filter_by_crime
+        filtering_home_df_copy, filter_by_crime = filter_by_crime_safe(filtering_home_df_copy)
+    if "property" in wanted:
+        print("EPC")
+        print(state["spec"]["property"])
+        filtering_home_df_copy = epc_filtering(state["spec"]["property"],filtering_home_df_copy )
     if "commute" in wanted:
         print("commute")
         print(state["spec"]["commute"])
         print(state["allowed_modes"])
-        houses_df = requested_filter_by_crime if "safe" in wanted else state["df_results"].copy()
-        user_chosen_destination, potential_house_df, modes_transport = transport_filtering(state, houses_df, modes)
-        # TODO
-        # potential_house_df and update with crime df
+        user_chosen_destination, filtering_home_df_copy, modes_transport = transport_filtering(state, filtering_home_df_copy, modes)
         print("MAX TIME IS ", state["spec"]["commute"])
         valid_stations = {}
         print(modes)
@@ -698,12 +721,22 @@ def free_data(state):
             tfl_flag = True if mode == "tube" else False
             valid_stations = journey_time(valid_stations, modes_transport[mode], user_chosen_destination['selected_destination'],state["spec"]["commute"]["max_minutes"], tfl_flag)
         for mode, stations_df in modes_transport.items():
-            potential_house_df = filter_homes_df_with_transport(potential_house_df, valid_stations, mode)
+            filtering_home_df_copy = filter_homes_df_with_transport(filtering_home_df_copy, valid_stations, mode)
 
-        print("COMMUTE FOUND HOMES")
-        print(potential_house_df)
-        print(len(potential_house_df))
-    return {"selected_destination":user_chosen_destination, "applicable_transports":modes_transport, "allowed_modes": state["allowed_modes"], "location_results": state["location_results"],"df_results": requested_filter_by_crime, "unfiltered_df_results":filter_by_crime,  "matched_location":state["matched_location"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": ""}
+    filtering_home_df_copy = green_space_pollution(filtering_home_df_copy)
+    if "green" in wanted:
+        print("filtering for green")
+        filtering_home_df_copy = filtering_home_df_copy.dropna(subset=["green_space_count"])
+    if "air" in wanted:
+        print("filtering for clean")
+        filtering_home_df_copy = filtering_home_df_copy.loc[
+            (filtering_home_df_copy["pm25"].isin(["Excellent", "Good"]))
+            | (filtering_home_df_copy["no2"].isin(["Excellent", "Good"]))
+            ] 
+    print("FOUND HOMES")
+    print(filtering_home_df_copy)
+    print(len(filtering_home_df_copy))
+    return {"selected_destination":user_chosen_destination, "applicable_transports":modes_transport, "allowed_modes": state["allowed_modes"], "location_results": state["location_results"],"df_results": filtering_home_df_copy, "unfiltered_df_results":filter_by_crime,  "matched_location":state["matched_location"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": ""}
 
 def general_places(state):
     print(f"general_places:")
@@ -717,6 +750,7 @@ def report(state):
 def no_matches(state):
     print(f"no_matches: ")
     return state
+
 # NEXT is """Crime information""" and """EPC data""" and """House analysis""" and """House area insight"""
 class HouseareaInsightAgent:
     def house_area_insight(self, state: State, max_retries: int = 3):
@@ -733,6 +767,7 @@ class HouseareaInsightAgent:
             area_insight = "No borough found in matched location."
         return {"location_results": state["location_results"],  "matched_location":state["matched_location"], "df_results": state["df_results"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": area_insight}
 
+# Present engery information as have it now 
 class EnergyEfficiencyInsightAgent:
     def energy_efficiency_insight(self, state: State, max_retries: int = 3):
 
@@ -765,6 +800,7 @@ class EnergyEfficiencyInsightAgent:
         print(f"Average habitable room counts: {habitable_room_counts / 10}, Average floor area: {total_floor_area / 10}, Average heating costs: {heating_costs / 10}, Most common potential energy efficiency band: {max(set(potential_energy_efficiency_bands), key=potential_energy_efficiency_bands.count)}")
         return {"location_results": state["location_results"],  "matched_location":state["matched_location"], "df_results": state["df_results"], "iteration": state["iteration"], "summary_feedback": None, "location": state["location"], "area_insight": state["area_insight"], "efc_data": efc_data}
 
+# Present crime infomation as have it? 
 class CrimeInformationAgent:
     def crime_information(self, state: State, max_retries: int = 3):
         locations = state["matched_location"]
@@ -897,7 +933,10 @@ def next_stage(current):
         print(f"Routing from stage: {current}")
         print(f"check spec {state["spec"]}")
         spec_set = set(state["spec"]["amenities"])
-        spec_set.update({"commute"} if state["spec"]["commute"]else None)
+        spec_set.update({"commute"} if state["spec"].get("commute") else {})
+        spec_set.update({"property"} if state["spec"].get("property")else {})
+        spec_set.update({"green"} if state["spec"].get("green")else {})
+        spec_set.update({"air"} if state["spec"].get("air")else {})
         print(f"spec state is {spec_set }")
         # print(f"check {spec_set & STAGE_KEYS[stage]}")
         if not state["matched_location"]:
@@ -916,8 +955,6 @@ house_review_pc = HouseReviewerAgent()
 house_area_insight = HouseareaInsightAgent()
 energy_efficiency_insight = EnergyEfficiencyInsightAgent()
 crime_information_agent = CrimeInformationAgent()
-# email_gatherer = EmailGathererAgent()
-# event_gatherer = EventGathererAgent()
 # analysis_agent = AnalysisAgent()
 # reviewer_agent = ReviewerAgent()
 # report_compiler = ReportCompilerAgent()
@@ -926,26 +963,26 @@ crime_information_agent = CrimeInformationAgent()
 builder = StateGraph(State)
 
 builder.add_node("location_gatherer", location_gatherer.location_check)
-builder.add_node("location_reviewer", location_reviewer.analyze_location_results)
-builder.add_node("house_review_pc", house_review_pc.house_pc)
-builder.add_node("free_data", free_data)
-builder.add_node("specific_places", specific_places)
-builder.add_node("general_places", general_places)
+# builder.add_node("location_reviewer", location_reviewer.analyze_location_results)
+# builder.add_node("house_review_pc", house_review_pc.house_pc)
+# builder.add_node("free_data", free_data)
+# builder.add_node("specific_places", specific_places)
+# builder.add_node("general_places", general_places)
 builder.add_node("report", report)
-builder.add_node("no_matches", no_matches)
-builder.add_node("house_area_insight", house_area_insight.house_area_insight)
-builder.add_node("energy_efficiency_insight", energy_efficiency_insight.energy_efficiency_insight)
-builder.add_node("crime_information_agent", crime_information_agent.crime_information)
+# builder.add_node("no_matches", no_matches)
+# builder.add_node("house_area_insight", house_area_insight.house_area_insight)
+# builder.add_node("energy_efficiency_insight", energy_efficiency_insight.energy_efficiency_insight)
+# builder.add_node("crime_information_agent", crime_information_agent.crime_information)
 # builder.add_node("analyze_data", analysis_agent.analyze_data)
 # builder.add_node("review_insights", reviewer_agent.review_insights)
 # builder.add_node("compile_report", report_compiler.compile_report)
 
 builder.add_edge(START, "location_gatherer")
-builder.add_edge("location_gatherer", "location_reviewer")
-builder.add_edge("location_reviewer", "house_review_pc")
+# builder.add_edge("location_gatherer", "location_reviewer")
+# builder.add_edge("location_reviewer", "house_review_pc")
 # builder.add_edge("house_review_pc", "house_area_insight")
-for stage in ORDER[:-1]:
-    builder.add_conditional_edges(stage, next_stage(stage), ORDER[1:] + ["no_matches"])
+# for stage in ORDER[:-1]:
+#     builder.add_conditional_edges(stage, next_stage(stage), ORDER[1:] + ["no_matches"])
 # builder.add_edge("house_area_insight", "energy_efficiency_insight")
 # builder.add_edge("energy_efficiency_insight", "crime_information_agent")
 # builder.add_edge("house_area_insight", "analyze_data")
@@ -955,13 +992,16 @@ for stage in ORDER[:-1]:
 
 # builder.add_conditional_edges("review_insights", lambda state: "analyze_data" if state["need_summary"] else "compile_report")
 
-# FIXED: Added the final edge to tell LangGraph where the execution ends
+
+
 builder.add_edge("report", END)
 graph = builder.compile(checkpointer=get_checkpointer())
 with main_content.form("search_form"):
     user_search = st.text_input("Where are you looking?","Merton, London, with good schools and indian restaurants, all in walking distance")
+    # change london transport to dlr, tram, tube and bus, ect
     allow_london_transport = st.checkbox("Allow London transport", value=True)
     allow_national_rail = st.checkbox("Allow National Rail", value=True)
+    # my_number = st.slider('Number of rooms', 1, 10)
     submitted = st.form_submit_button("Generate Report")
 
 if submitted:
@@ -973,15 +1013,6 @@ if submitted:
     initial_state = {
                     "user_search": user_search,
                     "allowed_modes": allowed_modes or None,
-                    "selected_destination": "",
-                    "applicable_transports": {},
-                    "location_results": [], 
-                    "matched_location": "", 
-                    "df_results": [], 
-                    "house_area_insight": "", 
-                    "efc_data": [], 
-                    "crime_information": {},
-                    "house_analysis": "",
                     "need_summary": False,
                     "iteration": 0,
                     "location": ""}
@@ -991,24 +1022,25 @@ if submitted:
         # Using streamlit spinner for better UX while running
         result = graph.invoke(initial_state, config)
         st.session_state.pending = result.get("__interrupt__")
+# pending state when needing to clarify destination for commute 
 if st.session_state.pending:
     payload = st.session_state.pending[0].value
-    names = [o["name"] for o in payload["options"]]
-    # SAFTEY CHECK FOR NAMES NEEDED
-    choice = st.selectbox("Which destination did you mean?", names)
-    print(names)
-    chosen = next(o for o in payload["options"] if o["name"] == choice)
-    if st.button("Confirm destination"):
-        result = graph.invoke(Command(resume=chosen), config)
-        st.session_state.pending = result.get("__interrupt__")  # None when finished
+    names = [o.get("name") for o in payload["options"] if o.get("name")]
+    if len(names) >0: 
+        choice = st.selectbox("Which destination did you mean?", names)
+        print(f"possible destations found {names}")
+        chosen = next(o for o in payload["options"] if o["name"] == choice)
+        if st.button("Confirm destination"):
+            result = graph.invoke(Command(resume=chosen), config)
+            st.session_state.pending = result.get("__interrupt__")  # None when finished
+            st.rerun()
+    else:
+        main_content.write(f"Re-running search as no matching destination for commute found")     
+        result = graph.invoke(Command(resume=None), config)
+        st.session_state.pending = result.get("__interrupt__")
         st.rerun()
-# else:
-#     graph = builder.compile()
 
-# # User input and process trigger
-# # user_search = main_content.text_input("Enter the location to find houses and what amenties you are looking for", "Merton, London, with good schools and indian restaurants, all in walking distance")
-# if main_content.button("Generate Report"):
-#     initial_state = {"user_search": user_search, "location_results": [], "matched_location": "", "df_results": [], "house_area_insight": "", "efc_data": [], "crime_information": {}, "house_analysis": "", "need_summary": False, "iteration": 0, "location": ""}
-#     # Using streamlit spinner for better UX while running
-#     with st.spinner(f"Agents are researching {user_search}... Check logs for details."):
-#         graph.invoke(initial_state)
+
+# clean up code running of what works (easier to read)
+# connect google maps BUT DONT RUN, so have flow of each function working and such 
+# edge cases for all 

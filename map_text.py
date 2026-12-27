@@ -259,6 +259,21 @@ DATA_SOURCES: dict[str, dict] = {
         "how": "average EPC band / heating cost",
         "join_key": "address",
     },
+    "property": {
+        "source": "your EPC lookup (get_property_room_count)",
+        "how": "average EPC band / heating cost",
+        "join_key": "address",
+    },
+    "green": {
+        "source": "overpass api",
+        "how": "count of all spaces",
+        "join_key": "clusters",
+    },
+    "clean": {
+        "source": "openaq",
+        "how": "calulcated and score air quality",
+        "join_key": "clusters",
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -464,4 +479,8 @@ def smoke_test(lat: float = 51.4012, lng: float = -0.1658) -> None:
 
 
 if __name__ == "__main__":
-    print(prompt_key_list())
+    with open("output.txt", "w") as file:
+        output = prompt_key_list()
+        print(output)
+        file.write(output)
+    # print(prompt_key_list())

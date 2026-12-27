@@ -10,6 +10,7 @@ import numpy as np
 from geopy.geocoders import Nominatim
 import ast
 from dotenv import load_dotenv
+from datetime import date
 
 load_dotenv()
 
@@ -29,7 +30,7 @@ TRANSPORT_60_MIN = {
 def filter_house_df(location_dict):
     Borough, Town_City, County, Postcode = location_dict.get("Borough"), location_dict.get("Town/City"), location_dict.get("County"), location_dict.get("Postcode")
     print(f"Filtering DataFrame for Borough: {Borough}, Town/City: {Town_City}, County: {County}, Postcode: {Postcode}")
-    houses_df = pd.read_csv("/Users/danishanrahulan/Downloads/house_prices_formated.csv")
+    houses_df = pd.read_csv("/Users/danishanrahulan/Downloads/house_prices_formated_with_epc.csv")
     original_df = houses_df.copy()
     houses_df = houses_df.dropna(subset=["Borough", "Town/City", "County", "Postcode"])
     houses_df = houses_df[houses_df["Price"] > 0]
@@ -625,3 +626,298 @@ def journeys(origin, dest, arrive):
     r.raise_for_status()
 
     return [it for it in r.json()["itineraries"]]
+
+
+# green space and pollution 
+from sklearn.cluster import DBSCAN
+
+def cluster_houses(df, eps=100, min_samples=3):
+
+    df = df.copy()
+
+    # Ensure coordinates are numeric
+    df["latitude"] = pd.to_numeric(df["latitude"], errors="coerce")
+    df["longitude"] = pd.to_numeric(df["longitude"], errors="coerce")
+
+    # Remove missing coordinates
+    df = df.dropna(subset=["latitude", "longitude"])
+
+    # Remove invalid geographic coordinates
+    df = df[
+        df["latitude"].between(-90, 90) &
+        df["longitude"].between(-180, 180)
+    ].copy()
+
+    if df.empty:
+        print("No valid house coordinates available.")
+        return df, pd.DataFrame()
+
+    coords = np.radians(df[["latitude", "longitude"]].values)
+
+    earth_radius = 6371000
+
+    dbscan = DBSCAN(
+        eps=eps / earth_radius,
+        min_samples=min_samples,
+        metric="haversine"
+    )
+
+    df["cluster"] = dbscan.fit_predict(coords)
+
+    clusters = (
+        df[df["cluster"] != -1]
+        .groupby("cluster")
+        .agg(
+            latitude=("latitude", "mean"),
+            longitude=("longitude", "mean"),
+            house_count=("cluster", "size")
+        )
+        .reset_index()
+    )
+
+    return df, clusters
+
+def build_green_space_query(clusters, radius=500):
+
+    queries = []
+
+    for _, cluster in clusters.iterrows():
+        lat = cluster["latitude"]
+        lon = cluster["longitude"]
+
+        for element in ["way", "relation"]:
+            queries.append(
+                f'{element}["leisure"~"^(park|garden|nature_reserve)$"]'
+                f'(around:{radius},{lat},{lon});'
+            )
+
+            queries.append(
+                f'{element}["landuse"~"^(grass|meadow|forest|recreation_ground)$"]'
+                f'(around:{radius},{lat},{lon});'
+            )
+
+    query = f"""
+    [out:json][timeout:60];
+    (
+        {"".join(queries)}
+    );
+    out center tags;
+    """
+
+    return query
+
+
+EMAIL = os.getenv('EMAIL')
+
+def fetch_overpass(query, max_retries=5):
+
+    url = "https://overpass-api.de/api/interpreter"
+
+    headers = {
+        "User-Agent": f"CrimeDataApp/1.0 (contact: {EMAIL})",
+        "Accept": "application/json",
+    }
+
+    for attempt in range(max_retries):
+        try:
+            response = requests.post(
+                url,
+                data={"data": query},
+                headers=headers,
+                timeout=120
+            )
+
+            if response.status_code == 200:
+                return response.json()
+
+            if response.status_code not in [429, 502, 503, 504]:
+                response.raise_for_status()
+
+            wait = 2 ** (attempt + 1)
+            print(f"Overpass busy ({response.status_code}). Retrying in {wait}s...")
+            time.sleep(wait)
+
+        except requests.RequestException as e:
+            if attempt == max_retries - 1:
+                raise
+
+            wait = 2 ** (attempt + 1)
+            print(f"Request failed: {e}. Retrying in {wait}s...")
+            time.sleep(wait)
+
+    raise RuntimeError("Overpass API unavailable after maximum retries")
+
+def green_space_clusters(clusters, output):
+    results = []
+    elements = output.get("elements", [])
+
+    for _, cluster in clusters.iterrows():
+        lat = cluster["latitude"]
+        lon = cluster["longitude"]
+
+        nearby_spaces = []
+        for element in elements:
+            # Check whether the element belongs to this cluster's radius
+            if element["type"] == "node":
+                space_lat = element.get("lat")
+                space_lon = element.get("lon")
+            else:
+                center = element.get("center", {})
+                space_lat = center.get("lat")
+                space_lon = center.get("lon")
+
+            if space_lat is None or space_lon is None:
+                continue
+
+            # Haversine distance
+            from math import radians, sin, cos, sqrt, atan2
+
+            R = 6371000
+
+            dlat = radians(space_lat - lat)
+            dlon = radians(space_lon - lon)
+
+            a = (
+                sin(dlat / 2) ** 2
+                + cos(radians(lat))
+                * cos(radians(space_lat))
+                * sin(dlon / 2) ** 2
+            )
+
+            distance = 2 * R * atan2(sqrt(a), sqrt(1 - a))
+
+            if distance <= 500:
+                nearby_spaces.append({
+                    "name": element.get("tags", {}).get("name", "Unnamed"),
+                    "distance_m": round(distance),
+                    "type": element["type"],
+                    "id": element["id"]
+                })
+
+        results.append({
+            "cluster": cluster["cluster"],
+            "latitude": lat,
+            "longitude": lon,
+            "house_count": cluster["house_count"],
+            "green_space_count": len(nearby_spaces),
+            "green_spaces": nearby_spaces
+        })
+
+    results_df = pd.DataFrame(results)
+    return results_df
+
+from openaq import OpenAQ
+import json
+from pathlib import Path
+from openaq.core.exceptions import HTTPRateLimitError
+
+# _CACHE_PATH = Path(__file__).resolve().parent / "openaq_sensor_cache.json"
+_CACHE_PATH = Path("openaq_sensor_cache.json").resolve().parent / "openaq_sensor_cache.json"
+_CACHE_TTL_SECONDS = 86_400  # 24 hours
+OPEN_AQ_KEY = os.getenv('OPEN_AQ_KEY')
+_openaq_client = None
+
+def _get_openaq_client() -> OpenAQ:
+    global _openaq_client
+    if _openaq_client is None:
+        _openaq_client = OpenAQ(api_key=OPEN_AQ_KEY, auto_wait=True)
+    return _openaq_client
+
+def _load_sensor_cache() -> dict[int, list[float]]:
+    if not _CACHE_PATH.exists():
+        return {}
+    raw = json.loads(_CACHE_PATH.read_text())
+    now = time.time()
+    return {
+        int(k): entry
+        for k, entry in raw.items()
+        if now - entry["ts"] < _CACHE_TTL_SECONDS
+    }
+
+
+def _save_sensor_cache(cache: dict[int, dict]) -> None:
+    _CACHE_PATH.write_text(json.dumps({str(k): v for k, v in cache.items()}))
+
+
+_SENSOR_CACHE: dict[int, dict] = _load_sensor_cache()
+
+def _get_sensor_values(client: OpenAQ, sensor_id: int, pollutant: str, max_retries: int = 4) -> list[float]:
+    entry = _SENSOR_CACHE.get(sensor_id)
+    if entry and (time.time() - entry["ts"] < _CACHE_TTL_SECONDS):
+        return entry["values"]
+
+    for attempt in range(max_retries):
+        try:
+            measurements = client.measurements.list(
+                sensors_id=sensor_id,
+                data="days",
+                date_from=date(2026, 1, 1),
+                date_to=date(2026, 12, 31),
+                limit=1000,
+            )
+            values = [
+                float(m.value)
+                for m in measurements.results
+                if m.value is not None and float(m.value) >= 0
+            ]
+            _SENSOR_CACHE[sensor_id] = {"ts": time.time(), "values": values}
+            _save_sensor_cache(_SENSOR_CACHE)
+            return values
+        except HTTPRateLimitError:
+            wait = 2 ** (attempt + 1)
+            print(f"429 on sensor {sensor_id} ({pollutant}), retrying in {wait}s...")
+            time.sleep(wait)
+        except Exception as e:
+            print(
+                f"Skipping sensor {sensor_id} ({pollutant}): "
+                f"{type(e).__name__}, status={getattr(e, 'status_code', 'unknown')}: {e}"
+            )
+            _SENSOR_CACHE[sensor_id] = {"ts": time.time(), "values": []}
+            _save_sensor_cache(_SENSOR_CACHE)
+            return []
+
+    return []
+
+def air_pollution(lat, lon):
+    client = _get_openaq_client()
+    pm25_rating = None
+    no2_rating = None
+    pm25 = {0:"Excellent", 5:"Good", 10:"Moderate", 15:"Poor", 20: "Poor", 25:"Very poor"}
+    no2 = {0:"Excellent", 10:"Good", 20:"Moderate", 30:"Poor", 40:"Very poor"}
+    locations_response = None
+    for attempt in range(4):
+        try:
+            locations_response = client.locations.list(coordinates=(lat, lon), radius=7000, limit=1000)
+            break
+        except HTTPRateLimitError:
+            time.sleep(2 ** (attempt + 1))
+
+    if locations_response is None:
+        return None, None
+
+    target_pollutants = ["pm25", "no2"]
+    neighborhood_measurements = {"pm25": [], "no2": []}
+
+    for loc in locations_response.results:
+        if loc.datetime_last and loc.datetime_last.utc < "2026-01-01":
+            continue
+
+        for sensor in loc.sensors:
+            pollutant = sensor.parameter.name.lower()
+            if pollutant not in target_pollutants:
+                continue
+            neighborhood_measurements[pollutant].extend(
+                _get_sensor_values(client, sensor.id, pollutant)
+            )
+
+    for pollutant, values in neighborhood_measurements.items():
+        if values:
+            yearly_avg = sum(values) / len(values)
+            print(f"{pollutant.upper()} average: {yearly_avg:.2f} µg/m³ ({len(values)} measurements)")
+            if pollutant == "pm25":
+                pm25_rating = pm25.get(5 * round(yearly_avg / 5))
+            if pollutant == "no2":
+                no2_rating = no2.get(10 * round(yearly_avg / 10))
+
+    print(f"raing it {pm25_rating} {no2_rating}")
+    return pm25_rating, no2_rating
